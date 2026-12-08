@@ -74,7 +74,7 @@
 //!   bit 10 Elapsed Time
 //!   bit 11 Remaining Time
 //!   bit 12 Force on Belt + Power Output (pair)
-//!   bit 13 (non-SIG) KingSmith step-count extension — see below
+//!   bit 13 (non-SIG) vendor step-count extension — see below
 //!
 //! Field sizes / resolutions (GATT Specification Supplement, Treadmill Data):
 //!   Instantaneous Speed   uint16  0.01 km/h
@@ -96,12 +96,10 @@
 //!   Force on Belt         sint16  1 N
 //!   Power Output          sint16  1 W
 //!
-//! KingSmith extension (bit 13, `0x2000` — NOT SIG-defined): three extra
-//! bytes after the standard fields — a uint16-LE step count plus one zero
-//! pad byte. The counter is pressure-sensor based. Because bit 13 is reserved
-//! in the spec, another vendor could set it meaning something else entirely,
-//! so the extension is parsed **only** for devices whose advertised name is a
-//! known KingSmith family ([`is_kingsmith_name`]) — never blanket.
+//! Vendor step extension (bit 13, `0x2000`): a uint16-LE step count and one
+//! trailing byte after the standard fields. The layout is verified on
+//! KingSmith and the Merach UltraWalk W60 Plus (`MR-W60.2-`). Bit 13 is
+//! reserved by the spec, so decoding requires a verified advertised name.
 
 use super::util::subscribe_staggered;
 use super::{Advertisement, BeltState, Driver, DriverHost, Emit, Sample};
@@ -147,9 +145,10 @@ pub const TRAINING_STATUS_UUID: &str = "00002ad3-0000-1000-8000-00805f9b34fb";
 // FTMS walking pads frequently advertise their name without the 0x1826
 // service UUID in the advertisement (the service only shows up after
 // connect + discovery), so `matches()` also recognises the real-world name
-// prefixes. The list is ported from qdomyos-zwift's device matcher
-// (src/devices/bluetooth.cpp), the widest-deployed collection of verified
-// FTMS treadmill names; comparison is case-insensitive.
+// prefixes. Most entries come from qdomyos-zwift's device matcher
+// (src/devices/bluetooth.cpp). Matching is case-insensitive.
+
+const W60_PLUS_NAME_PREFIX: &str = "MR-W60.2-";
 
 /// Name prefixes of walking pads verified to speak standard FTMS.
 pub const ADV_NAME_PREFIXES: &[&str] = &[
@@ -174,6 +173,7 @@ pub const ADV_NAME_PREFIXES: &[&str] = &[
     // different, proprietary Sperax protocol — qdomyos routes those to a
     // dedicated non-FTMS driver. Matching them here would mis-drive them.
     "SPERAX_RM-01",
+    W60_PLUS_NAME_PREFIX,
 ];
 
 /// KingSmith FTMS families, for gating the non-standard bit-13 step
@@ -198,6 +198,37 @@ pub(crate) fn is_kingsmith_name(name: &str) -> bool {
     KINGSMITH_FTMS_NAME_PREFIXES
         .iter()
         .any(|p| n.starts_with(p))
+}
+
+#[derive(Clone, Copy)]
+enum StepCountExtension {
+    None,
+    KingSmith,
+    W60Plus,
+}
+
+impl StepCountExtension {
+    fn for_name(name: &str) -> Self {
+        if normalized(name).starts_with(W60_PLUS_NAME_PREFIX) {
+            Self::W60Plus
+        } else if is_kingsmith_name(name) {
+            Self::KingSmith
+        } else {
+            Self::None
+        }
+    }
+
+    fn parse(self, buf: &[u8]) -> Result<FtmsTreadmillData, FtmsError> {
+        match self {
+            Self::None => parse_treadmill_data(buf),
+            Self::KingSmith => parse_treadmill_data_ext(buf, true),
+            Self::W60Plus => match parse_treadmill_data_ext(buf, true) {
+                // Keep the standard sample when only the step extension is incomplete.
+                Err(FtmsError::TooShort { .. }) => parse_treadmill_data(buf),
+                decoded => decoded,
+            },
+        }
+    }
 }
 
 // ---- Flag bits --------------------------------------------------------------
@@ -272,8 +303,8 @@ pub struct FtmsTreadmillData {
     pub force_on_belt_n: Option<i32>,
     /// Power output, Watts (may be negative).
     pub power_output_w: Option<i32>,
-    /// Step count from the non-standard KingSmith bit-13 extension. Only ever
-    /// set when the caller opted into the extension (known KingSmith device).
+    /// Step count from the non-standard bit-13 extension when enabled for the
+    /// device. The field retains its original KingSmith name for callers.
     pub kingsmith_steps: Option<u32>,
 }
 
@@ -597,7 +628,7 @@ impl Driver for Ftms {
             .flatten()
             .and_then(|p| p.local_name)
             .unwrap_or_default();
-        let kingsmith = is_kingsmith_name(&name);
+        let step_extension = StepCountExtension::for_name(&name);
 
         // Newest data-frame sample, before the pause overlay is applied.
         let mut latest = Sample::default();
@@ -650,7 +681,7 @@ impl Driver for Ftms {
             }
 
             host.record_frame(0xCD, &n.value);
-            let data = match parse_treadmill_data_ext(&n.value, kingsmith) {
+            let data = match step_extension.parse(&n.value) {
                 Ok(d) => d,
                 Err(e) => {
                     tracing::warn!("FTMS decode error: {e}");
@@ -928,6 +959,66 @@ mod tests {
         }
     }
 
+    // Synthetic values in the observed 22-byte W60 Plus notification layout.
+    const W60_PLUS_FRAME: [u8; 22] = [
+        0x8c, 0x25, // flags: distance, incline, energy, heart rate, elapsed time, steps
+        0x72, 0x01, // 3.70 km/h
+        0x10, 0x27, 0x00, // 10000 m
+        0x00, 0x00, 0x00, 0x00, // inclination and ramp angle
+        0x64, 0x00, 0xc8, 0x00, 0x04, // energy
+        0x00, // heart rate
+        0x60, 0x09, // 2400 s
+        0x00, 0x0f, 0x00, // 3840 steps and trailing byte
+    ];
+
+    #[test]
+    fn w60_plus_step_count_flows_into_the_sample() {
+        let decoder = StepCountExtension::for_name(" mr-w60.2-test ");
+        let sample = to_sample(&decoder.parse(&W60_PLUS_FRAME).unwrap());
+        assert_eq!(sample.steps, Some(3840));
+        assert_eq!(sample.distance_m, Some(10000.0));
+        assert_eq!(sample.duration_s, Some(2400));
+    }
+
+    #[test]
+    fn w60_plus_keeps_standard_fields_if_only_steps_are_truncated() {
+        let decoder = StepCountExtension::for_name("MR-W60.2-TEST");
+        let standard = parse_treadmill_data(&W60_PLUS_FRAME).unwrap();
+        for missing in 1..=3 {
+            let frame = &W60_PLUS_FRAME[..W60_PLUS_FRAME.len() - missing];
+            assert_eq!(decoder.parse(frame).unwrap(), standard, "missing {missing}");
+        }
+
+        let truncated_standard = &W60_PLUS_FRAME[..W60_PLUS_FRAME.len() - 4];
+        assert!(decoder.parse(truncated_standard).is_err());
+    }
+
+    #[test]
+    fn other_devices_keep_their_original_decoders() {
+        for name in [
+            "",
+            "MRK-TW50",
+            "MR-W60.20-TEST",
+            "URTM024",
+            "SPERAX_RM-01",
+            "LifeSpan-TM",
+        ] {
+            let decoder = StepCountExtension::for_name(name);
+            assert_eq!(
+                decoder.parse(&W60_PLUS_FRAME),
+                parse_treadmill_data(&W60_PLUS_FRAME),
+                "{name}"
+            );
+        }
+        for name in ["KS-MC21-TEST", "zp-zealr1-test"] {
+            let decoder = StepCountExtension::for_name(name);
+            let full = kingsmith_frame(4321);
+            for frame in [&full[..], &full[..full.len() - 1]] {
+                assert_eq!(decoder.parse(frame), parse_treadmill_data_ext(frame, true));
+            }
+        }
+    }
+
     // ---- Fitness Machine Status (0x2ADA) -------------------------------------
 
     /// The event shapes seen on real KS-MC21 captures, plus the spec map.
@@ -1073,6 +1164,7 @@ mod tests {
         for name in [
             "URTM024",
             "MRK-TW50",
+            "mr-w60.2-test",
             "SF-T7515",
             "CITYSPORTS-LINKER",
             "WELLFIT TM-101",
@@ -1110,6 +1202,7 @@ mod tests {
             "WalkingPad A1", // WiLink generation, not FTMS
             "LifeSpan-TM",
             "Some Headphones",
+            "MR-W60.20-TEST",
             "",
         ] {
             assert!(!Ftms.matches(&adv(name)), "{name}");
