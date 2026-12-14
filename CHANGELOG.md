@@ -12,6 +12,10 @@ commit messages.
 - Integrate the conservative BA09-B step-counter and reconnect fix from the
   0.5.3-pr6.1 test build. The narrowed signature still lacks new hardware validation.
 
+- Breaking API change (#9). Send the per-launch token on all HTTP reads
+  except health, and as the first text frame on the live WebSocket. The CLI
+  handles this automatically. Update connected clients before upgrading.
+
 ## 0.5.3-pr6.1
 
 - **PitPat: steps on the SupeRun BA09-B.** This pad (advertises as

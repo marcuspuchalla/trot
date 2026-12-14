@@ -25,7 +25,7 @@ pub async fn start_engine(data_dir: PathBuf) -> anyhow::Result<Engine> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
     }
     config::init_paths(&data_dir);
 
@@ -43,7 +43,7 @@ pub async fn start_engine(data_dir: PathBuf) -> anyhow::Result<Engine> {
         Err(e) => tracing::error!("phase0 retention migration failed: {e}"),
     }
 
-    // High-entropy per-launch token, required on state-changing /api calls so
+    // High-entropy per-launch token, required on private reads and writes so
     // neither another local process nor a cross-site request can drive the API.
     let token = format!(
         "{}{}",
