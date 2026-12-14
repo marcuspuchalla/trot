@@ -4040,6 +4040,42 @@ mod sync_safety_tests {
     }
 
     #[test]
+    fn imported_minute_survives_repeat_import_and_follower_rollups() {
+        set_test_device("follower");
+        let db = Db::open(":memory:").unwrap();
+        let day = local_date(now_ts() - 86400.);
+        let t = local_midnight(&day).unwrap() + 3600.;
+        let peer = json!({
+            "format": "lifespan-sc110-dump", "version": 2, "origin": "walker",
+            "sessions": [{"id": 1, "source": "walker", "started_ts": t,
+                "ended_ts": t + 59., "local_date": day, "steps_total": 290}],
+            "samples": [
+                {"session_id": 1, "ts": t + 1., "steps": 0, "status": 3},
+                {"session_id": 1, "ts": t + 50., "steps": 290, "status": 3}
+            ],
+            "rollups_1m": [{"session_id": 1, "bucket_ts": t as i64,
+                "steps_delta": 290, "running_samples": 60, "total_samples": 60}]
+        });
+        db.import_dump(&peer, "merge").unwrap();
+        for cycle in 0..=2 {
+            if cycle > 0 {
+                db.rollup_samples_at(t + cycle as f64 * 120.).unwrap();
+            }
+            let chart = db.timeseries("steps", 60, t, t + 60.).unwrap();
+            let steps: f64 = chart.iter().map(|b| b["value"].as_f64().unwrap()).sum();
+            let by_time = db.timeofday_totals(&day, 7200).unwrap();
+            let dump = db.export_all(false).unwrap();
+            assert_eq!(dump["rollups_1m"].as_array().unwrap().len(), 1);
+            assert_eq!(dump["rollups_1m"][0]["steps_delta"], 290, "cycle {cycle}");
+            assert_eq!(steps, 290., "chart at cycle {cycle}");
+            assert_eq!(by_time["steps"], 290, "time of day at cycle {cycle}");
+            if cycle == 1 {
+                db.import_dump(&peer, "merge").unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn foreign_raw_cannot_change_local_verdict_or_rollups() {
         set_test_device("recorder");
         let db = Db::open(":memory:").unwrap();

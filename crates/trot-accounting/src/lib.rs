@@ -19,13 +19,34 @@ pub fn increments(
     mut emit: impl FnMut(usize, i64),
 ) {
     let mut previous = seed;
+    let mut skip_next = false;
     for (i, &v) in values.iter().enumerate() {
-        if i > 0 && i + 1 < values.len() {
-            let (p, n) = (values[i - 1], values[i + 1]);
-            if (v.saturating_sub(p) > spike && v.saturating_sub(n) > spike)
-                || (p.saturating_sub(v) > spike && n.saturating_sub(v) > spike)
-            {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        // Judge short excursions against the last accepted reading, including
+        // a seed at the start of a new window. Two similar outliers must be
+        // skipped together or their internal delta will leak into the bank.
+        if let (Some(p), Some(&next)) = (previous, values.get(i + 1)) {
+            let high = v.saturating_sub(p) > spike;
+            let low = p.saturating_sub(v) > spike;
+            if (high && v.saturating_sub(next) > spike) || (low && next.saturating_sub(v) > spike) {
                 continue;
+            }
+            if let Some(&recovery) = values.get(i + 2) {
+                let peak = v.min(next);
+                let trough = v.max(next);
+                let high_pair = peak.saturating_sub(p) > spike
+                    && peak.saturating_sub(recovery) > spike
+                    && recovery <= p.saturating_add(spike);
+                let low_pair = p.saturating_sub(trough) > spike
+                    && recovery.saturating_sub(trough) > spike
+                    && recovery >= p.saturating_sub(spike);
+                if v.abs_diff(next) <= spike as u64 && (high_pair || low_pair) {
+                    skip_next = true;
+                    continue;
+                }
             }
         }
         match previous {
@@ -55,17 +76,9 @@ pub struct FieldGate {
     /// The envelope anchor: an accepted (value, ts). The allowed value at
     /// `now` is `value + ceiling × (now − ts) + burst`.
     anchor: Option<(u32, f64)>,
-    /// A deep decrease (value fell below half the anchor) seen on the
-    /// previous field-bearing sample: EITHER a genuine counter reset OR a
-    /// one-frame stale-low read — a causal gate cannot tell which, so the
-    /// judgement is DEFERRED one frame, mirroring `deglitch_walk`'s
-    /// lookahead: if the next value continues the low series, the drop was
-    /// a reset and the anchor adopts it; if the next value is back inside
-    /// the old envelope, the dip was a stale frame and the old anchor
-    /// stands. Without this, one stale-low read would wedge the anchor and
-    /// reject minutes of good samples — exactly the bad interaction with
-    /// the de-glitcher this comment exists to prevent.
-    pending_reset: Option<(u32, f64)>,
+    /// Keep the original anchor while up to two low readings may still
+    /// be stale. Store the first low reading, its time and the run length.
+    pending_reset: Option<(u32, f64, u8)>,
 }
 
 impl FieldGate {
@@ -84,16 +97,16 @@ impl FieldGate {
             self.anchor = Some((v, now));
             return true;
         };
-        if let Some((pv, pts)) = self.pending_reset.take() {
-            // One deferred frame after a deep drop (see the field's doc):
-            // does `v` continue the low series?
+        if let Some((pv, pts, count)) = self.pending_reset.take() {
             if (v as f64) <= pv as f64 + ceiling * (now - pts) + burst {
-                // Yes — the drop was a real reset. Adopt it as the anchor.
+                if count == 1 {
+                    self.pending_reset = Some((pv, pts, 2));
+                    return true;
+                }
+                // A third consistent low confirms a new counter series.
                 self.anchor = Some((pv, pts));
                 (av, ats) = (pv, pts);
             }
-            // No — the dip was a one-frame stale read; the old anchor stands
-            // and `v` is judged against it below.
         }
         let allowed = av as f64 + ceiling * (now - ats) + burst;
         if v as f64 > allowed {
@@ -101,9 +114,9 @@ impl FieldGate {
         }
         if v < av {
             // Decreases ALWAYS pass (resets are the storage layer's to
-            // judge); a deep one starts the one-frame reset deferral.
+            // judge); a deep one starts the short reset deferral.
             if (v as u64) * 2 < av as u64 {
-                self.pending_reset = Some((v, now));
+                self.pending_reset = Some((v, now, 1));
             }
         } else if v == av {
             // Idle counter: keep the envelope tight — without this, an idle
@@ -168,7 +181,7 @@ mod wasm {
                 None
             },
             pending_reset: if s[3] != 0.0 {
-                Some((s[4] as u32, s[5]))
+                Some((s[4] as u32, s[5], s[3] as u8))
             } else {
                 None
             },
@@ -180,8 +193,8 @@ mod wasm {
             s[2] = t;
         }
         s[3] = 0.0;
-        if let Some((v, t)) = gate.pending_reset {
-            s[3] = 1.0;
+        if let Some((v, t, count)) = gate.pending_reset {
+            s[3] = count as f64;
             s[4] = v as f64;
             s[5] = t;
         }
@@ -202,5 +215,32 @@ mod wasm {
             s[2] = t;
         }
         confirmed as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_dips_do_not_suppress_recovery_but_a_real_reset_reanchors() {
+        let mut gate = FieldGate::default();
+        for (i, value) in [1000, 1005, 100, 101, 1010, 1015, 0, 2, 4]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(gate.admit(value, i as f64, 8., 60.), "index {i}");
+        }
+        assert!(!gate.admit(1016, 9., 8., 60.));
+        assert!(gate.admit(6, 10., 8., 60.));
+    }
+
+    #[test]
+    fn seeded_tail_skips_a_stale_pair_and_credits_the_recovery() {
+        let mut accepted = Vec::new();
+        increments(&[346, 347, 1891, 1896], 50, 10, Some(1800), |i, delta| {
+            accepted.push((i, delta))
+        });
+        assert_eq!(accepted, [(2, 91), (3, 5)]);
     }
 }
