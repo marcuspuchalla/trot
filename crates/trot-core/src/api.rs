@@ -612,10 +612,12 @@ struct ExportParams {
 
 async fn api_export(State(s): State<Arc<AppState>>, Query(p): Query<ExportParams>) -> Response {
     let include_raw = p.include.eq_ignore_ascii_case("raw");
-    let dump =
-        s.db.export_since(include_raw, p.since)
-            .unwrap_or_else(|_| json!({}));
-    let body = serde_json::to_string(&dump).unwrap_or_default();
+    let Ok(dump) = s.db.export_since(include_raw, p.since) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "history export failed").into_response();
+    };
+    let Ok(body) = serde_json::to_string(&dump) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "history encoding failed").into_response();
+    };
     let filename = format!(
         "lifespan-sc110-{}.json",
         chrono::Local::now().format("%Y%m%d-%H%M%S")
@@ -638,38 +640,10 @@ async fn api_export(State(s): State<Arc<AppState>>, Query(p): Query<ExportParams
 /// first-run/empty state and reload their data afterwards. The snapshot persists
 /// across restarts and reinstalls (same data dir).
 async fn api_data_reset(State(s): State<Arc<AppState>>) -> Json<Value> {
-    // Full snapshot includes raw so a reset→restore round-trip loses nothing.
-    let dump = match s.db.export_all(true) {
-        Ok(d) => d,
-        Err(e) => return Json(json!({"ok": false, "error": format!("export failed: {e}")})),
+    let (sessions, samples) = match s.db.snapshot_and_reset(&crate::config::snapshot_path()) {
+        Ok(counts) => counts,
+        Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
-    // Refuse to reset an already-empty DB: otherwise a second reset would export
-    // nothing and overwrite the *first* reset's good snapshot with an empty one,
-    // making the earlier data unrecoverable. Restore first if that's the intent.
-    let count = |k: &str| {
-        dump.get(k)
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    };
-    let has_data = ["sessions", "samples", "rollups_1m", "speed_marks"]
-        .iter()
-        .any(|k| count(k) > 0);
-    if !has_data {
-        return Json(json!({
-            "ok": false,
-            "error": "nothing to reset — the database is already empty (use restore to recover a prior snapshot)"
-        }));
-    }
-    let path = crate::config::snapshot_path();
-    if let Err(e) =
-        crate::config::atomic_write(&path, &serde_json::to_vec(&dump).unwrap_or_default())
-    {
-        return Json(json!({"ok": false, "error": format!("could not save snapshot: {e}")}));
-    }
-    if let Err(e) = s.db.wipe_all() {
-        return Json(json!({"ok": false, "error": format!("wipe failed: {e}")}));
-    }
     s.set_active_session(None);
     s.set_last_state(None);
     s.invalidate_today(); // the DB is now empty; don't serve cached totals
@@ -680,9 +654,7 @@ async fn api_data_reset(State(s): State<Arc<AppState>>) -> Json<Value> {
     st.setup_complete = false;
     crate::config::save_settings(&st);
     s.set_device_id(None); // stops the worker and wakes it to wait for re-pair
-    Json(
-        json!({"ok": true, "snapshot_sessions": count("sessions"), "snapshot_samples": count("samples")}),
-    )
+    Json(json!({"ok": true, "snapshot_sessions": sessions, "snapshot_samples": samples}))
 }
 
 #[derive(Deserialize)]

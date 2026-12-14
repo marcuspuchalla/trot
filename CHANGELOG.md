@@ -12,6 +12,12 @@ commit messages.
 - Integrate the conservative BA09-B step-counter and reconnect fix from the
   0.5.3-pr6.1 test build. The narrowed signature still lacks new hardware validation.
 
+- Preserve a peer's recorded minutes when rolling up local data and prevent
+  overlapping raw samples from doubling the charts (#10).
+- Reject malformed replacement backups before clearing history. Restore
+  archived raw samples even when they predate the normal retention window.
+  Save and clear history under one database lock during a reset.
+
 ## 0.5.3-pr6.1
 
 - **PitPat: steps on the SupeRun BA09-B.** This pad (advertises as
