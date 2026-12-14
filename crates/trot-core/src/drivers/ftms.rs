@@ -110,7 +110,7 @@ use btleplug::api::{CharPropFlags, Characteristic, Peripheral as _};
 use futures::StreamExt;
 use serde::Serialize;
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---- UUIDs ------------------------------------------------------------------
 
@@ -369,18 +369,17 @@ impl<'a> Cursor<'a> {
 /// Reads the u16 LE flags first, then conditionally reads each optional field in
 /// the exact order defined by the spec. Returns `FtmsError::TooShort` rather than
 /// panicking when the buffer is truncated. Bit 13 is treated as reserved
-/// (ignored) — see [`parse_treadmill_data_ext`] for the KingSmith variant.
+/// (ignored) — see [`parse_treadmill_data_ext`] for the opt-in vendor variant.
 pub fn parse_treadmill_data(buf: &[u8]) -> Result<FtmsTreadmillData, FtmsError> {
     parse_treadmill_data_ext(buf, false)
 }
 
 /// [`parse_treadmill_data`], optionally interpreting the non-standard
-/// KingSmith bit-13 extension (u16-LE step count + one pad byte trailing the
+/// vendor bit-13 extension (u16-LE step count + one pad byte trailing the
 /// standard fields).
 ///
-/// `kingsmith_steps` must only be `true` for devices positively identified as
-/// KingSmith family ([`is_kingsmith_name`]): bit 13 is *reserved* in the SIG
-/// spec, and interpreting it blanket would misread another vendor's frames.
+/// Only enable `kingsmith_steps` for identified KingSmith or W60 Plus devices.
+/// Bit 13 is reserved and another vendor could use a different layout.
 /// With `false`, a set bit 13 is ignored and any trailing bytes are left
 /// untouched (the standard fields still decode correctly).
 pub fn parse_treadmill_data_ext(
@@ -403,8 +402,13 @@ pub fn parse_treadmill_data_ext(
         out.total_distance_m = Some(cur.u24()?);
     }
     if flags & FLAG_INCLINATION != 0 {
-        out.inclination_pct = Some(cur.i16()? as f64 * 0.1);
-        out.ramp_angle_deg = Some(cur.i16()? as f64 * 0.1);
+        // FTMS 1.0.1 §4.4.1.5–6, 10–12 and 17–18 define unavailable
+        // markers for individual fields in mandatory groups. Consume each
+        // field even when unavailable to keep the following fields aligned.
+        let inclination = cur.i16()?;
+        let ramp = cur.i16()?;
+        out.inclination_pct = (inclination != i16::MAX).then_some(inclination as f64 * 0.1);
+        out.ramp_angle_deg = (ramp != i16::MAX).then_some(ramp as f64 * 0.1);
     }
     if flags & FLAG_ELEVATION_GAIN != 0 {
         out.positive_elevation_gain_m = Some(cur.u16()? as f64 * 0.1);
@@ -417,9 +421,12 @@ pub fn parse_treadmill_data_ext(
         out.average_pace = Some(cur.u8()? as f64 * 0.1);
     }
     if flags & FLAG_EXPENDED_ENERGY != 0 {
-        out.total_energy_kcal = Some(cur.u16()? as u32);
-        out.energy_per_hour_kcal = Some(cur.u16()? as u32);
-        out.energy_per_minute_kcal = Some(cur.u8()? as u32);
+        let total = cur.u16()?;
+        let hourly = cur.u16()?;
+        let minute = cur.u8()?;
+        out.total_energy_kcal = (total != u16::MAX).then_some(u32::from(total));
+        out.energy_per_hour_kcal = (hourly != u16::MAX).then_some(u32::from(hourly));
+        out.energy_per_minute_kcal = (minute != u8::MAX).then_some(u32::from(minute));
     }
     if flags & FLAG_HEART_RATE != 0 {
         out.heart_rate_bpm = Some(cur.u8()?);
@@ -434,8 +441,10 @@ pub fn parse_treadmill_data_ext(
         out.remaining_time_s = Some(cur.u16()? as u32);
     }
     if flags & FLAG_FORCE_POWER != 0 {
-        out.force_on_belt_n = Some(cur.i16()? as i32);
-        out.power_output_w = Some(cur.i16()? as i32);
+        let force = cur.i16()?;
+        let power = cur.i16()?;
+        out.force_on_belt_n = (force != i16::MAX).then_some(i32::from(force));
+        out.power_output_w = (power != i16::MAX).then_some(i32::from(power));
     }
     if kingsmith_steps && flags & FLAG_KINGSMITH_STEPS != 0 {
         // KingSmith extension: u16-LE step count + one zero pad byte, trailing
@@ -541,7 +550,7 @@ const RUNNING_THRESHOLD_KMH: f64 = 0.05;
 /// A decoded record as a neutral SI sample. FTMS already speaks SI, so this is
 /// mostly a field mapping; only the belt state is synthesised (from speed).
 /// Standard FTMS has no step counter, so `steps` is only ever set from the
-/// name-gated KingSmith extension — absent everywhere else, never zero.
+/// name-gated vendor extension on KingSmith and W60 Plus devices.
 pub(crate) fn to_sample(d: &FtmsTreadmillData) -> Sample {
     Sample {
         speed_kmh: d.instantaneous_speed,
@@ -556,6 +565,49 @@ pub(crate) fn to_sample(d: &FtmsTreadmillData) -> Sample {
                 BeltState::Standby
             }
         }),
+    }
+}
+
+/// FTMS 1.0.1 §4.19 ends each record with the notification containing
+/// instantaneous speed. Keep only the counters from this record, never
+/// a history of packets. A missing final notification has no sequence
+/// number, so abandon stale or overlapping fragments conservatively.
+#[derive(Default)]
+struct Record {
+    pending: Option<(Instant, u16, Sample)>,
+}
+
+impl Record {
+    fn push(
+        &mut self,
+        decoder: StepCountExtension,
+        frame: &[u8],
+        now: Instant,
+    ) -> Result<Option<Sample>, FtmsError> {
+        // Taking before parsing also drops pending fields on a damaged frame.
+        let previous = self.pending.take();
+        let data = decoder.parse(frame)?;
+        // Both flag bytes have already been checked by the parser.
+        let flags = u16::from_le_bytes([frame[0], frame[1]]);
+        let mut fields = flags & !FLAG_MORE_DATA;
+        let mut started = now;
+        let mut sample = to_sample(&data);
+        if let Some((first, seen, prior)) = previous {
+            if now.duration_since(first) < Duration::from_secs(1) && seen & fields == 0 {
+                started = first;
+                fields |= seen;
+                sample.distance_m = sample.distance_m.or(prior.distance_m);
+                sample.steps = sample.steps.or(prior.steps);
+                sample.duration_s = sample.duration_s.or(prior.duration_s);
+                sample.calories = sample.calories.or(prior.calories);
+            }
+        }
+        if flags & FLAG_MORE_DATA != 0 {
+            self.pending = Some((started, fields, sample));
+            Ok(None)
+        } else {
+            Ok(Some(sample))
+        }
     }
 }
 
@@ -629,6 +681,7 @@ impl Driver for Ftms {
             .and_then(|p| p.local_name)
             .unwrap_or_default();
         let step_extension = StepCountExtension::for_name(&name);
+        let mut record = Record::default();
 
         // Newest data-frame sample, before the pause overlay is applied.
         let mut latest = Sample::default();
@@ -664,6 +717,7 @@ impl Driver for Ftms {
                 let Some(pause) = pause_effect(&ev) else {
                     continue; // no state claim (target changes etc.)
                 };
+                record = Record::default();
                 paused = pause;
                 // Re-state the latest known reading under the new overlay —
                 // but only once there IS a reading; an all-None sample says
@@ -681,14 +735,14 @@ impl Driver for Ftms {
             }
 
             host.record_frame(0xCD, &n.value);
-            let data = match step_extension.parse(&n.value) {
-                Ok(d) => d,
+            let base = match record.push(step_extension, &n.value, Instant::now()) {
+                Ok(Some(sample)) => sample,
+                Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!("FTMS decode error: {e}");
                     continue;
                 }
             };
-            let base = to_sample(&data);
             if base.state == Some(BeltState::Running) {
                 paused = false; // the belt is factually moving; any pause ended
             }
@@ -734,6 +788,92 @@ mod tests {
     /// 7 (Expended Energy), 10 (Elapsed Time).
     /// flags = 0b0100_1000_0100 = 0x0484 — the exact flag shape a real Urevo
     /// E1L notifies.
+    #[test]
+    fn unavailable_fields_are_absent_without_shifting_later_counters() {
+        let flags = FLAG_INCLINATION
+            | FLAG_EXPENDED_ENERGY
+            | FLAG_ELAPSED_TIME
+            | FLAG_FORCE_POWER
+            | FLAG_KINGSMITH_STEPS;
+        let mut frame = flags.to_le_bytes().to_vec();
+        frame.extend([0x2c, 1, 0xff, 0x7f, 0xff, 0x7f]); // speed, incline, ramp
+        frame.extend([0xff; 5]); // all energy fields unavailable
+        frame.extend([0x34, 0x12, 0xff, 0x7f, 0xff, 0x7f]); // time, force, power
+        frame.extend([0xff, 0xff, 0]); // vendor step count, not an energy sentinel
+        let data = StepCountExtension::W60Plus.parse(&frame).unwrap();
+        assert_eq!(to_sample(&data).calories, None);
+        assert_eq!(data.energy_per_hour_kcal, None);
+        assert_eq!(data.energy_per_minute_kcal, None);
+        assert_eq!(data.inclination_pct, None);
+        assert_eq!(data.ramp_angle_deg, None);
+        assert_eq!(data.force_on_belt_n, None);
+        assert_eq!(data.power_output_w, None);
+        assert_eq!(data.elapsed_time_s, Some(0x1234));
+        assert_eq!(data.kingsmith_steps, Some(65_535));
+        assert_eq!(data.instantaneous_speed, Some(3.0));
+
+        let one_missing = [0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 3];
+        let d = parse_treadmill_data(&one_missing).unwrap();
+        assert_eq!(d.total_energy_kcal, Some(0));
+        assert_eq!(d.energy_per_hour_kcal, None);
+        assert_eq!(d.energy_per_minute_kcal, Some(3));
+    }
+
+    #[test]
+    fn split_record_emits_once_and_never_carries_counters_into_the_next_record() {
+        let now = Instant::now();
+        let mut record = Record::default();
+        let mut push = |data: &[u8]| record.push(StepCountExtension::W60Plus, data, now).unwrap();
+        assert_eq!(push(&[5, 0, 0x34, 0x12, 0]), None);
+        assert_eq!(push(&[1, 0x20, 99, 0, 0]), None);
+        let sample = push(&[0, 4, 0x2c, 1, 45, 0]).unwrap();
+        assert_eq!(sample.distance_m, Some(4660.0));
+        assert_eq!(sample.steps, Some(99));
+        assert_eq!(sample.duration_s, Some(45));
+        assert_eq!(sample.speed_kmh, Some(3.0));
+        assert_eq!(sample.state, Some(BeltState::Running));
+        let stopped = push(&[0, 0, 0, 0]).unwrap();
+        assert_eq!(stopped.state, Some(BeltState::Standby));
+        assert_eq!(stopped.steps, None);
+        assert_eq!(stopped.duration_s, None);
+        assert_eq!(stopped.distance_m, None);
+    }
+
+    #[test]
+    fn incomplete_records_expire_and_corrupt_or_overlapping_packets_start_fresh() {
+        let now = Instant::now();
+        let distance = [5, 0, 100, 0, 0];
+        let last = [0, 0, 0x2c, 1];
+        let decoder = StepCountExtension::None;
+        let mut record = Record::default();
+        assert!(record.push(decoder, &distance, now).unwrap().is_none());
+        let next = now + Duration::from_secs(1);
+        assert_eq!(
+            record
+                .push(decoder, &last, next)
+                .unwrap()
+                .unwrap()
+                .distance_m,
+            None
+        );
+        record.push(decoder, &distance, next).unwrap();
+        assert!(record.push(decoder, &[1], next).is_err());
+        assert_eq!(
+            record
+                .push(decoder, &last, next)
+                .unwrap()
+                .unwrap()
+                .distance_m,
+            None
+        );
+        record.push(decoder, &distance, next).unwrap();
+        let current = record
+            .push(decoder, &[4, 0, 0, 0, 3, 0, 0], next)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.distance_m, Some(3.0));
+    }
+
     #[test]
     fn speed_distance_energy_time_frame() {
         let flags: u16 = FLAG_TOTAL_DISTANCE | FLAG_EXPENDED_ENERGY | FLAG_ELAPSED_TIME;

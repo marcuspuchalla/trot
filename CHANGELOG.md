@@ -9,6 +9,8 @@ commit messages.
 
 ## Unreleased
 
+- Combine split FTMS notifications into one reading. Leave unavailable
+  energy, slope, force and power fields empty (#13).
 - Read the Merach UltraWalk W60 Plus step count over Bluetooth FTMS. If the
   step extension is incomplete, keep recording the standard treadmill data.
 - Integrate the conservative BA09-B step-counter and reconnect fix from the
