@@ -12,6 +12,9 @@ commit messages.
 - Integrate the conservative BA09-B step-counter and reconnect fix from the
   0.5.3-pr6.1 test build. The narrowed signature still lacks new hardware validation.
 
+- Reconnect after a LifeSpan poll timeout so a delayed reading cannot be
+  recorded under the next metric (#16).
+
 ## 0.5.3-pr6.1
 
 - **PitPat: steps on the SupeRun BA09-B.** This pad (advertises as

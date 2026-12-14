@@ -26,8 +26,8 @@ use crate::diagnostics::Link as Peripheral;
 use crate::telemetry::{speed_kmh, STATUS_PAUSED, STATUS_RUNNING, STATUS_STANDBY, STATUS_SUMMARY};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use btleplug::api::{Characteristic, Peripheral as _, WriteType};
-use futures::{FutureExt, StreamExt};
+use btleplug::api::{Characteristic, Peripheral as _, ValueNotification, WriteType};
+use futures::{FutureExt, Stream, StreamExt};
 use std::collections::BTreeSet;
 use std::time::Duration;
 use uuid::Uuid;
@@ -69,12 +69,24 @@ pub const DEFAULT_POLL_ROTATION: &[u8] = &[
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// Consecutive unanswered polls (~2s each) before we treat a seemingly-"connected"
-/// link as dead and force a full reconnect. macOS can leave a peripheral handle
-/// open with no disconnect event after the treadmill sleeps/powers off; without
-/// this the worker would poll a stale link forever and never re-scan when the
-/// belt comes back.
-const MAX_DEAD_POLLS: u32 = 15;
+
+// Replies carry no opcode. Once a write or reply times out, the next FFF1
+// frame is ambiguous. End this driver run so the supervisor disconnects
+// before starting another rotation, even if the OS still reports a link.
+async fn read_response(
+    notifications: &mut (impl Stream<Item = ValueNotification> + Unpin),
+) -> Result<Vec<u8>> {
+    tokio::time::timeout(RESPONSE_TIMEOUT, async {
+        while let Some(notification) = notifications.next().await {
+            if notification.uuid == NOTIFY_CHAR_UUID {
+                return Ok(notification.value);
+            }
+        }
+        Err(anyhow!("notification stream ended"))
+    })
+    .await
+    .map_err(|_| anyhow!("LifeSpan reply timed out, reconnecting to resynchronise"))?
+}
 
 /// 6-byte `A1 OPCODE 00 00 00 00` request frame.
 pub fn build_request(opcode: u8) -> [u8; 6] {
@@ -288,7 +300,6 @@ impl Driver for LifeSpan {
 
         let mut reader = Reader::new();
         let mut idx = 0usize;
-        let mut dead_polls: u32 = 0;
 
         loop {
             let opcode = DEFAULT_POLL_ROTATION[idx % DEFAULT_POLL_ROTATION.len()];
@@ -302,46 +313,13 @@ impl Driver for LifeSpan {
                 link.record("discard_stale", serde_json::json!({"characteristic":n.uuid,"payload":crate::diagnostics::frame(&n.value)}));
             }
 
-            // Bound the write: a stale link can block the write forever with no
-            // disconnect event, which would wedge the worker.
-            match tokio::time::timeout(
+            tokio::time::timeout(
                 RESPONSE_TIMEOUT,
                 link.write(&write_char, &build_request(opcode), WriteType::WithResponse),
             )
             .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(e.into()), // real BLE error → reconnect
-                Err(_) => {
-                    dead_polls += 1;
-                    tracing::warn!(
-                        "timeout writing opcode 0x{opcode:02x} ({dead_polls}/{MAX_DEAD_POLLS})"
-                    );
-                    if dead_polls >= MAX_DEAD_POLLS {
-                        return Err(anyhow!("link unresponsive; forcing reconnect"));
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                    continue;
-                }
-            }
-
-            // Await the next notification with a timeout (responses don't echo opcode).
-            let frame = match tokio::time::timeout(RESPONSE_TIMEOUT, notifications.next()).await {
-                Ok(Some(n)) => n.value,
-                Ok(None) => return Err(anyhow!("notification stream ended")),
-                Err(_) => {
-                    dead_polls += 1;
-                    tracing::warn!(
-                        "timeout waiting for response to opcode 0x{opcode:02x} ({dead_polls}/{MAX_DEAD_POLLS})"
-                    );
-                    if dead_polls >= MAX_DEAD_POLLS {
-                        return Err(anyhow!("link unresponsive; forcing reconnect"));
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                    continue;
-                }
-            };
-            dead_polls = 0; // a frame arrived → the link is alive
+            .map_err(|_| anyhow!("LifeSpan write timed out, reconnecting to resynchronise"))??;
+            let frame = read_response(&mut notifications).await?;
             host.record_frame(opcode, &frame); // raw capture for protocol diagnostics
 
             match reader.feed(opcode, &frame) {
@@ -412,6 +390,41 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_speed_reply_cannot_be_consumed_as_steps() {
+        let speed = vec![REQ_PREFIX, RESP_OK, 3, 10, 0, 0];
+        // The formats overlap. The parser alone would accept this as 778 steps.
+        assert_eq!(decode_steps(&speed).unwrap(), 778);
+        let mut replies = Box::pin(futures::stream::once(async move {
+            tokio::time::sleep(RESPONSE_TIMEOUT + POLL_INTERVAL * 2).await;
+            ValueNotification {
+                uuid: NOTIFY_CHAR_UUID,
+                value: speed,
+            }
+        }));
+        let error = read_response(&mut replies).await.unwrap_err();
+        assert!(error.to_string().contains("reconnecting"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_telemetry_characteristic_can_answer_a_poll() {
+        let mut replies = futures::stream::iter([
+            ValueNotification {
+                uuid: WRITE_CHAR_UUID,
+                value: vec![0; 6],
+            },
+            ValueNotification {
+                uuid: NOTIFY_CHAR_UUID,
+                value: vec![REQ_PREFIX, RESP_OK, 0, 9, 0, 0],
+            },
+        ]);
+        assert_eq!(
+            decode_steps(&read_response(&mut replies).await.unwrap()).unwrap(),
+            9
+        );
+        assert!(read_response(&mut replies).await.is_err());
     }
 
     #[test]
