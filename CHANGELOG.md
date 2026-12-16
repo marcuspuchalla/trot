@@ -9,9 +9,13 @@ commit messages.
 
 ## Unreleased
 
+- Read the Merach UltraWalk W60 Plus step count over Bluetooth FTMS. If the
+  step extension is incomplete, keep recording the standard treadmill data.
 - Integrate the conservative BA09-B step-counter and reconnect fix from the
   0.5.3-pr6.1 test build. The narrowed signature still lacks new hardware validation.
 
+- Building from source now requires Rust 1.89. Update bundled SQLite,
+  JSON, ZIP, URL and runtime dependencies and use Jiff for local dates.
 - Breaking API change (#9). Send the per-launch token on all HTTP reads
   except health, and as the first text frame on the live WebSocket. The CLI
   handles this automatically. Update connected clients before upgrading.

@@ -104,7 +104,7 @@ profile instead. Pre-generated scripts for every shell also ship in each release
 archive under `completions/`.
 
 ### Build from source
-Needs a [Rust toolchain](https://rustup.rs) — **1.85 or newer** — and on Linux
+Needs a [Rust toolchain](https://rustup.rs) — **1.89 or newer** — and on Linux
 also `libdbus-1-dev` and `pkg-config`.
 
 ```sh
@@ -205,9 +205,11 @@ full-size treadmills alike. Three ways in:
   verify yours. `trot scan` also recognises the verified FTMS walking pads by
   their advertised names — Urevo\*, Merach\*, Sunny Health & Fitness\*,
   CitySports\*, WellFit\*, Mobvoi\*, Sportstech\* (sWalk), YPOO\*, TheRun\*,
-  Sperax\* (RM-01) and newer KingSmith models among them. On KingSmith FTMS
-  pads Trot also reads the vendor's step-count extension, so steps accrue
-  there too. (Tested on real hardware: LifeSpan by us, the Urevo URTM030 by a contributor.)
+  Sperax\* (RM-01) and newer KingSmith models among them. Trot also reads
+  the step-count extension on KingSmith FTMS pads and the Merach UltraWalk
+  W60 Plus that advertises an `MR-W60.2-` name. The W60 Plus counter was
+  verified against the treadmill display. LifeSpan was tested on real
+  hardware by the project, and the Urevo URTM030 by a contributor.
 
 FTMS is per-model: if your treadmill has an "FTMS" or "broadcast to Zwift/Kinomap"
 mode, `trot scan` will find it. The **FitShow\*** OEM family (the `FS-…` BLE

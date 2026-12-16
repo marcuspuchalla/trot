@@ -7,7 +7,6 @@
 
 use crate::db::{now_ts, Db};
 use crate::telemetry::{speed_kmh, speed_mph, Telemetry};
-use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -184,11 +183,7 @@ impl AppState {
                     .join(" ");
                 json!({
                     "ts": ts,
-                    "iso": Local
-                        .timestamp_opt(*ts as i64, 0)
-                        .single()
-                        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-                        .unwrap_or_default(),
+                    "iso": crate::db::iso_local(*ts),
                     "opcode": format!("0x{opcode:02x}"),
                     "hex": hex,
                 })
@@ -310,7 +305,7 @@ impl AppState {
     }
 
     fn today_str() -> String {
-        Local::now().format("%Y-%m-%d").to_string()
+        jiff::ZonedDateTime::now().date().to_string()
     }
 
     fn avg_speed_payload(&self, local_date: &str) -> Value {
