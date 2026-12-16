@@ -7,7 +7,6 @@
 
 use crate::db::{now_ts, Db};
 use crate::telemetry::{speed_kmh, speed_mph, Telemetry};
-use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,10 +25,10 @@ pub struct AppState {
     /// Displayed speed/distance unit ("km/h" or "mph"). Runtime-settable from the
     /// setup wizard / settings, so it's behind a lock.
     display_unit: Mutex<String>,
-    /// Random per-launch token required on state-changing /api calls. The daemon
+    /// Random per-launch token for private API requests and the live stream. The daemon
     /// publishes it (with the port) in the handshake file so the CLI / Nowhere can
     /// send it; it stops other local processes and cross-site requests from driving
-    /// the loopback API. Enforced by the request `guard` in `api.rs`.
+    /// the loopback API. Enforced in `api.rs`.
     pub token: String,
     pub diagnostics: Arc<crate::diagnostics::Capture>,
     pub diagnostic_inventory: Mutex<Option<Value>>,
@@ -184,11 +183,7 @@ impl AppState {
                     .join(" ");
                 json!({
                     "ts": ts,
-                    "iso": Local
-                        .timestamp_opt(*ts as i64, 0)
-                        .single()
-                        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-                        .unwrap_or_default(),
+                    "iso": crate::db::iso_local(*ts),
                     "opcode": format!("0x{opcode:02x}"),
                     "hex": hex,
                 })
@@ -310,7 +305,7 @@ impl AppState {
     }
 
     fn today_str() -> String {
-        Local::now().format("%Y-%m-%d").to_string()
+        jiff::ZonedDateTime::now().date().to_string()
     }
 
     fn avg_speed_payload(&self, local_date: &str) -> Value {

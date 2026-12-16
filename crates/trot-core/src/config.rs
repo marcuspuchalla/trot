@@ -37,24 +37,28 @@ pub struct DevicesConfig {
 /// On Unix the temp file is created 0600 **before** any bytes are written, so the
 /// content is never briefly world-readable — this matters for `runtime.json`,
 /// which carries the API token. Setting the mode after the rename (as we used to)
-/// left exactly such a window. `sync_all` before the rename means the rename is
-/// durable, not just atomic.
+/// left exactly such a window. Use an exclusive file per writer so concurrent
+/// saves cannot truncate each other's temporary files.
 pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path)
+    let mut f = opts.open(&tmp)?;
+    let result = (move || {
+        f.write_all(data)?;
+        f.sync_all()
+    })()
+    .and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn init_paths(data_dir: &std::path::Path) {
@@ -296,7 +300,7 @@ mod tests {
     fn atomic_write_creates_private_files() {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("trot-atomic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("trot-atomic-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("runtime.json");
 
@@ -311,11 +315,14 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // No temp file is left behind.
-        assert!(
-            !dir.join("runtime.tmp").exists(),
-            "temp file must be renamed away"
-        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // An existing sibling must never receive the next token.
+        let other = dir.join("other");
+        std::fs::write(&other, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("runtime.tmp")).unwrap();
+        atomic_write(&path, b"third").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -134,13 +134,15 @@ pub fn now_ts() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn local_time(ts: f64) -> Option<jiff::ZonedDateTime> {
+    jiff::Timestamp::from_second(ts as i64)
+        .ok()
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()))
+}
+
 fn local_date(ts: f64) -> String {
-    // chrono local time, matching Python datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-    use chrono::{Local, TimeZone};
-    Local
-        .timestamp_opt(ts as i64, 0)
-        .single()
-        .map(|d| d.format("%Y-%m-%d").to_string())
+    local_time(ts)
+        .map(|d| d.date().to_string())
         .unwrap_or_default()
 }
 
@@ -378,10 +380,7 @@ fn raw_floor(c: &Connection) -> f64 {
 
 /// Local hour (0..23) of a unix timestamp.
 fn local_hour(ts: f64) -> usize {
-    use chrono::{Local, TimeZone, Timelike};
-    Local
-        .timestamp_opt(ts as i64, 0)
-        .single()
+    local_time(ts)
         .map(|d| d.hour() as usize)
         .unwrap_or(0)
         .min(23)
@@ -617,22 +616,23 @@ fn write_banked_totals(c: &Connection, sid: i64, t: SessionTotals) -> Result<()>
 /// same local timezone the rest of the engine derives `local_date` in. `None`
 /// if the string doesn't parse (or the wall-clock is ambiguous, e.g. a DST gap).
 fn local_midnight(date: &str) -> Option<f64> {
-    use chrono::{Local, NaiveDate, TimeZone};
-    let d = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    let naive = d.and_hms_opt(0, 0, 0)?;
-    Local
-        .from_local_datetime(&naive)
-        .single()
-        .map(|dt| dt.timestamp() as f64)
+    let d = parse_local_date(date)?;
+    jiff::tz::TimeZone::system()
+        .to_ambiguous_timestamp(d.at(0, 0, 0, 0))
+        .unambiguous()
+        .ok()
+        .map(|t| t.as_second() as f64)
+}
+
+pub(crate) fn parse_local_date(date: &str) -> Option<jiff::civil::Date> {
+    let d = date.parse::<jiff::civil::Date>().ok()?;
+    (d.to_string() == date).then_some(d)
 }
 
 /// Human-readable local timestamp for diagnostic dumps ("YYYY-MM-DD HH:MM:SS").
-fn iso_local(ts: f64) -> String {
-    use chrono::{Local, TimeZone};
-    Local
-        .timestamp_opt(ts as i64, 0)
-        .single()
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+pub(crate) fn iso_local(ts: f64) -> String {
+    local_time(ts)
+        .map(|d| d.strftime("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_default()
 }
 
@@ -2647,7 +2647,7 @@ fn rows_as_json(c: &Connection, sql: &str) -> Result<Vec<Value>> {
 /// Same, with bound parameters — used by the time-bounded raw export.
 fn rows_as_json_p<P: rusqlite::Params>(c: &Connection, sql: &str, p: P) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(sql)?;
-    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut out = Vec::new();
     let mut rows = stmt.query(p)?;
     while let Some(row) = rows.next()? {
@@ -2669,6 +2669,31 @@ fn rows_as_json_p<P: rusqlite::Params>(c: &Connection, sql: &str, p: P) -> Resul
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_dates_require_calendar_dates_and_round_trip_across_dst() {
+        for invalid in ["2026-02-29", "2026-13-01", "2026-01-02T00:00:00", ""] {
+            assert!(parse_local_date(invalid).is_none());
+        }
+        for date in ["2024-02-29", "2026-03-29", "2026-10-25", "2026-11-01"] {
+            // Some zones skip or repeat midnight. Never pick an arbitrary offset.
+            let d = parse_local_date(date).unwrap();
+            let tz = jiff::tz::TimeZone::system();
+            let result = local_midnight(date);
+            if tz
+                .to_ambiguous_timestamp(d.at(0, 0, 0, 0))
+                .unambiguous()
+                .is_err()
+            {
+                assert!(result.is_none());
+            } else {
+                let ts = result.unwrap();
+                assert_eq!(local_date(ts), date);
+                assert_eq!(local_hour(ts), 0);
+                assert_eq!(iso_local(ts), format!("{date} 00:00:00"));
+            }
+        }
+    }
+
     use super::*;
 
     fn mem() -> Db {

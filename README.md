@@ -104,7 +104,7 @@ profile instead. Pre-generated scripts for every shell also ship in each release
 archive under `completions/`.
 
 ### Build from source
-Needs a [Rust toolchain](https://rustup.rs) — **1.85 or newer** — and on Linux
+Needs a [Rust toolchain](https://rustup.rs) — **1.89 or newer** — and on Linux
 also `libdbus-1-dev` and `pkg-config`.
 
 ```sh
@@ -119,7 +119,7 @@ directory; that's how the CLI and any UI find it.
 
 | Route | Method | What it gives you |
 |---|---|---|
-| `/api/health` | GET | Is the daemon up, is a treadmill connected, and which engine version |
+| `/api/health` | GET | Daemon availability and version, plus connection status with a token |
 | `/api/state` | GET | Full snapshot: connection, live telemetry, today's totals, which protocol driver claimed the treadmill and whether it has reported steps |
 | `/api/today` | GET | Today's totals plus a 24-hour step breakdown |
 | `/api/sessions`, `/api/sessions/:id` | GET | Recorded sessions |
@@ -138,7 +138,11 @@ directory; that's how the CLI and any UI find it.
 | `/api/mark/speed` | POST | Record the speed you set on the console |
 | `/ws` | WS | Live telemetry, session and status events |
 
-**Writes need the token.** Send it as `x-sc110-token`, read from `runtime.json`.
+**Client migration for the next release.** Read the token from `runtime.json`
+on each launch. Send it as `x-sc110-token` on all HTTP requests except the
+public `GET /api/health` discovery probe. For `/ws`, send the token alone in
+the first text frame within five seconds of connecting. The server sends the
+initial snapshot only after authentication. Keep the token out of URLs and logs.
 
 ## Security & privacy
 Trot is local-first: your data lives in a SQLite file on your machine, there is no
@@ -147,18 +151,16 @@ And Trot only *observes* your treadmill — it cannot start, stop, or change the
 speed of the belt; there is deliberately no code that controls the machine.
 
 What's enforced:
-- The data directory is created `0700` and `runtime.json` (which carries the API
+- On Unix the data directory is set to `0700` and `runtime.json` (which carries the API
   token) `0600`, so **other users on the machine can't read your data or drive the
   API**.
-- Every state-changing call requires the per-launch token.
+- Private reads, scans, writes and live data require the per-launch token.
 - Requests must carry a loopback `Host` (defeats DNS rebinding), and any browser
   `Origin` must be on a small allow-list — this covers the `/ws` upgrade, which
   CORS does not.
 
-What's deliberately *not* enforced: **read-only endpoints don't require the
-token.** A process running as you, that discovers the port, can read your activity
-data — but such a process could equally well just open the SQLite file, so the
-token would be theatre. Trot assumes your user account is your trust boundary.
+A process running under your own account can access the handshake and
+SQLite files. Treat applications running under that account as trusted.
 
 ## Supported treadmills
 Trot reads treadmills over **Bluetooth Low Energy** — under-desk walking pads and
@@ -203,9 +205,11 @@ full-size treadmills alike. Three ways in:
   verify yours. `trot scan` also recognises the verified FTMS walking pads by
   their advertised names — Urevo\*, Merach\*, Sunny Health & Fitness\*,
   CitySports\*, WellFit\*, Mobvoi\*, Sportstech\* (sWalk), YPOO\*, TheRun\*,
-  Sperax\* (RM-01) and newer KingSmith models among them. On KingSmith FTMS
-  pads Trot also reads the vendor's step-count extension, so steps accrue
-  there too. (Tested on real hardware: LifeSpan by us, the Urevo URTM030 by a contributor.)
+  Sperax\* (RM-01) and newer KingSmith models among them. Trot also reads
+  the step-count extension on KingSmith FTMS pads and the Merach UltraWalk
+  W60 Plus that advertises an `MR-W60.2-` name. The W60 Plus counter was
+  verified against the treadmill display. LifeSpan was tested on real
+  hardware by the project, and the Urevo URTM030 by a contributor.
 
 FTMS is per-model: if your treadmill has an "FTMS" or "broadcast to Zwift/Kinomap"
 mode, `trot scan` will find it. The **FitShow\*** OEM family (the `FS-…` BLE

@@ -58,11 +58,80 @@ async fn writes_require_the_token() {
     assert_eq!(status(r).await, StatusCode::OK);
 }
 
+fn authorized_get(uri: &str) -> Request<Body> {
+    let mut request = req("GET", uri);
+    request
+        .headers_mut()
+        .insert("x-sc110-token", TOKEN.parse().unwrap());
+    request
+}
+
 #[tokio::test]
-async fn reads_do_not_require_the_token() {
-    // Deliberate: a process running as you could read the SQLite file anyway,
-    // so a token on reads would be theatre. Documented in the README.
+async fn health_is_public_but_private_reads_require_the_launch_token() {
     assert_eq!(status(req("GET", "/api/health")).await, StatusCode::OK);
+    let router = app();
+    for path in [
+        "/api/export?include=raw",
+        "/api/diag",
+        "/api/sessions",
+        "/api/sessions/1",
+        "/api/analytics",
+        "/api/timeofday",
+        "/api/steps/by-device",
+        "/api/data/snapshot",
+        "/api/today",
+        "/api/state",
+        "/api/devices",
+        "/api/settings",
+        "/api/rollup/status",
+        "/api/scan",
+    ] {
+        for method in ["GET", "HEAD"] {
+            for origin in [
+                None,
+                Some("http://localhost:5173"),
+                Some("tauri://localhost"),
+            ] {
+                let mut request = req(method, path);
+                if let Some(origin) = origin {
+                    request
+                        .headers_mut()
+                        .insert("origin", origin.parse().unwrap());
+                }
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            }
+        }
+    }
+    let mut wrong = req("GET", "/api/export");
+    wrong
+        .headers_mut()
+        .insert("x-sc110-token", "stale".parse().unwrap());
+    assert_eq!(status(wrong).await, StatusCode::FORBIDDEN);
+    let mut valid = authorized_get("/api/export?include=raw");
+    valid
+        .headers_mut()
+        .insert("origin", "http://localhost:5173".parse().unwrap());
+    let response = router.oneshot(valid).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "http://localhost:5173"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let dump: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(dump["format"], "lifespan-sc110-dump");
+    assert!(dump["samples"].is_array());
+}
+
+#[tokio::test]
+async fn invalid_durations_are_rejected_before_bluetooth_or_analytics() {
+    for uri in [
+        "/api/scan?seconds=NaN",
+        "/api/analytics?metric=steps&resolution=hour&range_days=NaN",
+    ] {
+        assert_eq!(status(authorized_get(uri)).await, StatusCode::BAD_REQUEST);
+    }
 }
 
 // ---- Host header (DNS-rebinding) ------------------------------------------
@@ -117,7 +186,7 @@ async fn loopback_hosts_are_accepted() {
 #[tokio::test]
 async fn a_hostile_origin_is_rejected_even_on_reads() {
     for origin in ["https://evil.example", "http://127.0.0.1.evil.example"] {
-        let mut r = req("GET", "/api/state");
+        let mut r = authorized_get("/api/state");
         r.headers_mut().insert("origin", origin.parse().unwrap());
         assert_eq!(
             status(r).await,
@@ -135,7 +204,7 @@ async fn the_app_and_dev_origins_are_accepted() {
         "https://tauri.localhost",
         "http://localhost:5199",
     ] {
-        let mut r = req("GET", "/api/state");
+        let mut r = authorized_get("/api/state");
         r.headers_mut().insert("origin", origin.parse().unwrap());
         assert_eq!(
             status(r).await,
@@ -149,7 +218,45 @@ async fn the_app_and_dev_origins_are_accepted() {
 async fn no_origin_header_passes_through() {
     // The CLI and the app's own Rust calls send no Origin; they must not be
     // caught by a check aimed at browsers.
-    assert_eq!(status(req("GET", "/api/state")).await, StatusCode::OK);
+    assert_eq!(status(authorized_get("/api/state")).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn websocket_withholds_the_snapshot_until_the_first_frame_authenticates() {
+    use futures::{SinkExt, StreamExt};
+    use tokio::time::{timeout, Duration};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app()).await.unwrap() });
+    for invalid in [
+        Message::Text("bad".into()),
+        Message::Binary(TOKEN.as_bytes().to_vec()),
+        Message::Text("x".repeat(1025)),
+    ] {
+        let (mut client, _) = connect_async(&url).await.unwrap();
+        client.send(invalid).await.unwrap();
+        let reply = timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+    }
+
+    let (mut client, _) = connect_async(&url).await.unwrap();
+    client.send(Message::Text(TOKEN.into())).await.unwrap();
+    let first = timeout(Duration::from_secs(2), client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let snapshot: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(snapshot["type"], "snapshot");
+    assert!(!snapshot.to_string().contains(TOKEN));
+    server.abort();
 }
 
 // ---- response hardening ----------------------------------------------------
@@ -169,17 +276,11 @@ async fn responses_carry_nosniff() {
 async fn analytics_rejects_an_absurd_bucket_count() {
     // 5 years at minute resolution is ~2.6M buckets — a cheap request that would
     // otherwise turn into a CPU and memory amplifier.
-    let r = req(
-        "GET",
-        "/api/analytics?metric=steps&resolution=minute&range_days=1825",
-    );
+    let r = authorized_get("/api/analytics?metric=steps&resolution=minute&range_days=1825");
     assert_eq!(status(r).await, StatusCode::BAD_REQUEST);
 
     // The same range at a sane resolution is fine.
-    let r = req(
-        "GET",
-        "/api/analytics?metric=steps&resolution=day&range_days=1825",
-    );
+    let r = authorized_get("/api/analytics?metric=steps&resolution=day&range_days=1825");
     assert_eq!(status(r).await, StatusCode::OK);
 }
 
@@ -191,7 +292,7 @@ async fn analytics_validates_metric_and_resolution() {
         "/api/analytics?metric=steps&resolution=hour&range_days=0",
     ] {
         assert_eq!(
-            status(req("GET", uri)).await,
+            status(authorized_get(uri)).await,
             StatusCode::BAD_REQUEST,
             "{uri}"
         );
@@ -226,6 +327,11 @@ async fn health_reports_the_engine_version() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["ok"], true);
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert!(v.get("connected").is_none());
+    let resp = app().oneshot(authorized_get("/api/health")).await.unwrap();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let private: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(private["connected"], false);
 }
 
 #[tokio::test]
@@ -239,7 +345,7 @@ async fn unknown_routes_are_404_not_500() {
 /// /api + /ws is a public contract).
 #[tokio::test]
 async fn state_carries_the_additive_driver_and_steps_supported_fields() {
-    let resp = app().oneshot(req("GET", "/api/state")).await.unwrap();
+    let resp = app().oneshot(authorized_get("/api/state")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -285,7 +391,7 @@ async fn state_carries_the_additive_driver_and_steps_supported_fields() {
 /// the loud half of the gate (its constants live in ble.rs).
 #[tokio::test]
 async fn diag_reports_the_gate_rejection_counter() {
-    let resp = app().oneshot(req("GET", "/api/diag")).await.unwrap();
+    let resp = app().oneshot(authorized_get("/api/diag")).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
