@@ -28,6 +28,7 @@ pub async fn start_engine(data_dir: PathBuf) -> anyhow::Result<Engine> {
         std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
     }
     config::init_paths(&data_dir);
+    config::prepare_identities(&data_dir)?;
 
     let db = Arc::new(db::Db::open(config::db_path())?);
 

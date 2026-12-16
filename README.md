@@ -123,6 +123,7 @@ directory; that's how the CLI and any UI find it.
 | `/api/state` | GET | Full snapshot: connection, live telemetry, today's totals, which protocol driver claimed the treadmill and whether it has reported steps |
 | `/api/today` | GET | Today's totals plus a 24-hour step breakdown |
 | `/api/sessions`, `/api/sessions/:id` | GET | Recorded sessions |
+| `/api/sessions/by-uid/:uid` | DELETE | Delete a finished session and record its deletion for sync |
 | `/api/analytics` | GET | Bucketed timeseries (`metric`, `resolution`, `range_days`) |
 | `/api/timeofday` | GET | Cumulative steps up to a point in a given day |
 | `/api/steps/by-device` | GET | Daily steps split by the device that recorded them |
@@ -132,8 +133,8 @@ directory; that's how the CLI and any UI find it.
 | `/api/pair`, `/api/unpair` | POST | Pair / forget the active treadmill |
 | `/api/connect`, `/api/disconnect` | POST | Reversibly drop or resume the BLE link |
 | `/api/devices/active`, `/api/devices/forget` | POST | Switch / forget a device |
-| `/api/settings` | GET/POST | Unit, locale, device label, first-run flag |
-| `/api/import`, `/api/data/reset`, `/api/data/restore` | POST | Backup & restore |
+| `/api/settings` | GET/POST | Read recorder ID, manage unit, locale, device label, first-run flag and reporting time zone |
+| `/api/import`, `/api/data/reset`, `/api/data/restore` | POST | Archive merge or replacement, incremental sync and snapshot recovery |
 | `/api/rollup/status`, `/api/rollup/run` | GET/POST | Retention internals |
 | `/api/mark/speed` | POST | Record the speed you set on the console |
 | `/ws` | WS | Live telemetry, session and status events |

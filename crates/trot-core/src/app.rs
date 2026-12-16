@@ -305,7 +305,7 @@ impl AppState {
     }
 
     fn today_str() -> String {
-        jiff::ZonedDateTime::now().date().to_string()
+        crate::calendar::date(crate::db::now_ts())
     }
 
     fn avg_speed_payload(&self, local_date: &str) -> Value {

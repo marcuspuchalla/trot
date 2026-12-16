@@ -9,13 +9,14 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+trot-accounting = { path = "../trot-accounting" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors"] }
 btleplug = "0.11"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 futures = "0.3"
 anyhow = "1"
 # Makes the Driver trait's async `run` dyn-dispatchable (native `async fn in

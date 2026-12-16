@@ -11,6 +11,7 @@ static DEVICE_ID_FILE: OnceLock<PathBuf> = OnceLock::new();
 static DEVICES_FILE: OnceLock<PathBuf> = OnceLock::new();
 static DB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SNAPSHOT_PATH: OnceLock<PathBuf> = OnceLock::new();
+static FALLBACK_RECORDER_ID: OnceLock<String> = OnceLock::new();
 static SETTINGS_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct Device {
     pub id: String,
     pub name: String,
     pub last_seen: f64,
+    #[serde(default = "new_treadmill_id")]
+    pub treadmill_uid: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +87,40 @@ pub struct AppSettings {
     /// (it defaults to the platform, e.g. "macOS"); shown as "Unknown" if blank.
     #[serde(default)]
     pub device_name: String,
+    /// Immutable installation identity. Never included in user-editable patches.
+    #[serde(default = "default_recorder_id")]
+    pub recorder_id: String,
+    /// Frozen migration label; only used for rows without recorder_id.
+    #[serde(default)]
+    pub legacy_device_name: Option<String>,
+    /// Fixed IANA reporting zone; travel does not silently move history.
+    #[serde(default = "default_reporting_timezone")]
+    pub reporting_timezone: String,
+}
+
+pub fn default_recorder_id() -> String {
+    FALLBACK_RECORDER_ID
+        .get_or_init(|| uuid::Uuid::new_v4().to_string())
+        .clone()
+}
+fn default_reporting_timezone() -> String {
+    jiff::tz::TimeZone::system()
+        .iana_name()
+        .unwrap_or("UTC")
+        .to_owned()
+}
+pub fn recorder_id() -> String {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| load_settings().recorder_id).clone()
+}
+pub fn legacy_device_name() -> String {
+    static LABEL: OnceLock<String> = OnceLock::new();
+    LABEL
+        .get_or_init(|| {
+            let s = load_settings();
+            s.legacy_device_name.unwrap_or(s.device_name)
+        })
+        .clone()
 }
 
 fn default_locale() -> String {
@@ -100,6 +137,9 @@ impl Default for AppSettings {
             display_unit: default_unit(),
             setup_complete: false,
             device_name: String::new(),
+            recorder_id: default_recorder_id(),
+            legacy_device_name: Some(String::new()),
+            reporting_timezone: default_reporting_timezone(),
         }
     }
 }
@@ -112,7 +152,10 @@ pub fn device_name() -> String {
 pub fn load_settings() -> AppSettings {
     if let Some(path) = SETTINGS_FILE.get() {
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(s) = serde_json::from_str::<AppSettings>(&text) {
+            if let Ok(mut s) = serde_json::from_str::<AppSettings>(&text) {
+                if s.legacy_device_name.is_none() {
+                    s.legacy_device_name = Some(s.device_name.clone());
+                }
                 return s;
             }
         }
@@ -130,6 +173,62 @@ pub fn load_settings() -> AppSettings {
         s.setup_complete = true;
     }
     s
+}
+
+/// Persist new IDs before attributing any history to them. Never replace
+/// malformed files with defaults or continue with an ID that failed to save.
+pub(crate) fn prepare_identities(dir: &std::path::Path) -> anyhow::Result<()> {
+    use serde_json::Value;
+    let settings = dir.join("settings.json");
+    let devices = dir.join("devices.json");
+    let mut device_update = None;
+    if devices.try_exists()? {
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&devices)?)?;
+        anyhow::ensure!(
+            data.is_object() && data["devices"].is_array(),
+            "invalid device settings"
+        );
+        let cfg: DevicesConfig = serde_json::from_value(data.clone())?;
+        let mut changed = false;
+        for (i, device) in cfg.devices.iter().enumerate() {
+            anyhow::ensure!(!device.treadmill_uid.is_empty(), "empty treadmill identity");
+            let row = &mut data["devices"][i];
+            anyhow::ensure!(row.is_object(), "invalid device entry");
+            if row.get("treadmill_uid").is_none() {
+                row["treadmill_uid"] = Value::String(device.treadmill_uid.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            device_update = Some(serde_json::to_vec_pretty(&data)?);
+        }
+    }
+    let existing = settings.try_exists()?;
+    let mut data: Value = if existing {
+        serde_json::from_slice(&std::fs::read(&settings)?)?
+    } else {
+        serde_json::to_value(load_settings())?
+    };
+    let parsed: AppSettings = serde_json::from_value(data.clone())?;
+    anyhow::ensure!(
+        data.is_object() && !parsed.recorder_id.is_empty(),
+        "invalid recorder settings"
+    );
+    if !existing
+        || data.get("recorder_id").is_none()
+        || data["legacy_device_name"].is_null()
+        || data.get("reporting_timezone").is_none()
+    {
+        data["recorder_id"] = Value::String(parsed.recorder_id);
+        data["legacy_device_name"] =
+            Value::String(parsed.legacy_device_name.unwrap_or(parsed.device_name));
+        data["reporting_timezone"] = Value::String(parsed.reporting_timezone);
+        atomic_write(&settings, &serde_json::to_vec_pretty(&data)?)?;
+    }
+    if let Some(bytes) = device_update {
+        atomic_write(&devices, &bytes)?;
+    }
+    Ok(())
 }
 
 pub fn save_settings(s: &AppSettings) {
@@ -172,6 +271,20 @@ fn now() -> f64 {
 
 // ---- devices store ---------------------------------------------------------
 
+fn new_treadmill_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+pub fn active_treadmill_uid() -> Option<String> {
+    let id = active_device_id()?;
+    Some(
+        load_devices()
+            .devices
+            .into_iter()
+            .find(|d| d.id == id)
+            .map(|d| d.treadmill_uid)
+            .unwrap_or_else(|| format!("{}/{id}", recorder_id())),
+    )
+}
 pub fn load_devices() -> DevicesConfig {
     if let Some(path) = DEVICES_FILE.get() {
         if let Ok(text) = std::fs::read_to_string(path) {
@@ -191,6 +304,7 @@ pub fn load_devices() -> DevicesConfig {
                         id,
                         name: "Treadmill".into(),
                         last_seen: now(),
+                        treadmill_uid: new_treadmill_id(),
                     }],
                 };
                 save_devices(&cfg);
@@ -228,6 +342,7 @@ pub fn add_and_activate(id: &str, name: Option<&str>) -> DevicesConfig {
                 .unwrap_or("Treadmill")
                 .to_string(),
             last_seen: now(),
+            treadmill_uid: new_treadmill_id(),
         }),
     }
     cfg.active = Some(id.to_string());
@@ -288,6 +403,36 @@ pub fn display_unit() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migrate_partial_identities_once_and_preserve_unreadable_settings() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("trot-identity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        let devices = dir.join("devices.json");
+        let old = br#"{"active":"a","devices":[{"id":"a","name":"A","last_seen":1,"treadmill_uid":"keep"},{"id":"b","name":"B","last_seen":2}]}"#;
+        std::fs::write(&devices, old).unwrap();
+        std::fs::write(&settings, b"{").unwrap();
+        assert!(prepare_identities(&dir).is_err());
+        assert_eq!(std::fs::read(&settings).unwrap(), b"{");
+        assert_eq!(std::fs::read(&devices).unwrap(), old);
+        std::fs::write(&settings, br#"{"device_name":"first","extra":17}"#).unwrap();
+        prepare_identities(&dir).unwrap();
+        let read = |path: &PathBuf| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let original = read(&settings);
+        let paired = read(&devices);
+        assert!(original["recorder_id"].is_string());
+        assert_eq!(original["legacy_device_name"], "first");
+        assert_eq!(original["extra"], 17);
+        assert_eq!(paired["devices"][0]["treadmill_uid"], "keep");
+        assert!(paired["devices"][1]["treadmill_uid"].is_string());
+        prepare_identities(&dir).unwrap();
+        assert_eq!(read(&settings), original);
+        assert_eq!(read(&devices), paired);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// `runtime.json` carries the API token, so the file must never exist in a
     /// world-readable state — not even briefly. Creating it 0600 up front (rather
     /// than chmod-ing after the rename) is what guarantees that.

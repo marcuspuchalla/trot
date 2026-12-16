@@ -39,6 +39,12 @@ async fn status(r: Request<Body>) -> StatusCode {
 
 #[tokio::test]
 async fn writes_require_the_token() {
+    for (method, path) in [
+        ("DELETE", "/api/sessions/by-uid/a"),
+        ("POST", "/api/import?mode=sync"),
+    ] {
+        assert_eq!(status(req(method, path)).await, StatusCode::FORBIDDEN);
+    }
     // No token at all.
     assert_eq!(
         status(req("POST", "/api/disconnect")).await,

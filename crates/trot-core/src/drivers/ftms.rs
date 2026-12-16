@@ -541,7 +541,7 @@ fn effective_state(speed_derived: Option<BeltState>, paused: bool) -> Option<Bel
 
 /// FTMS treadmills push Treadmill Data ~1 Hz; tolerate a quiet belt before
 /// treating the link as dead.
-const FTMS_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const FTMS_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// A belt reporting less than this is stopped: FTMS has no explicit status in
 /// Treadmill Data, so the running flag is derived from the speed itself.
@@ -701,6 +701,14 @@ impl Driver for Ftms {
                     if !link.is_connected().await.unwrap_or(false) {
                         return Err(anyhow!("FTMS link dropped; reconnecting"));
                     }
+                    // Re-emit a known stop so the ingestion debounce can finish
+                    // even when firmware sends only a single stop notification.
+                    if latest.state.is_some() && latest.state != Some(BeltState::Running) {
+                        emit(Sample {
+                            state: effective_state(latest.state, paused),
+                            ..latest.clone()
+                        });
+                    }
                     continue;
                 }
             };
@@ -719,6 +727,16 @@ impl Driver for Ftms {
                 };
                 record = Record::default();
                 paused = pause;
+                if matches!(
+                    ev,
+                    MachineStatus::Reset
+                        | MachineStatus::StoppedByUser
+                        | MachineStatus::StoppedBySafetyKey
+                        | MachineStatus::PausedByUser
+                ) {
+                    latest.speed_kmh = Some(0.0);
+                    latest.state = Some(BeltState::Standby);
+                }
                 // Re-state the latest known reading under the new overlay —
                 // but only once there IS a reading; an all-None sample says
                 // nothing.
@@ -746,6 +764,7 @@ impl Driver for Ftms {
             if base.state == Some(BeltState::Running) {
                 paused = false; // the belt is factually moving; any pause ended
             }
+            // Record already joined this measurement. Do not retain earlier counters.
             latest = base;
             emit(Sample {
                 state: effective_state(latest.state, paused),
