@@ -14,6 +14,9 @@ commit messages.
 - Integrate the conservative BA09-B step-counter and reconnect fix from the
   0.5.3-pr6.1 test build. The narrowed signature still lacks new hardware validation.
 
+- Building from source now requires Rust 1.89. Update bundled SQLite,
+  JSON, ZIP, URL and runtime dependencies and use Jiff for local dates.
+
 ## 0.5.3-pr6.1
 
 - **PitPat: steps on the SupeRun BA09-B.** This pad (advertises as

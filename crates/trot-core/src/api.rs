@@ -352,7 +352,7 @@ async fn api_timeofday(
         None => return (StatusCode::BAD_REQUEST, "date is required").into_response(),
     };
     // Validate the local-date shape (same "YYYY-MM-DD" convention as sessions).
-    if chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").is_err() {
+    if crate::db::parse_local_date(&date).is_none() {
         return (StatusCode::BAD_REQUEST, "date must be YYYY-MM-DD").into_response();
     }
     let until_sod = match p.until_sod {
@@ -378,9 +378,7 @@ async fn api_steps_by_device(
     Query(p): Query<StepsByDeviceParams>,
 ) -> Response {
     let days = p.days.unwrap_or(30).clamp(1, 400);
-    let since = (chrono::Local::now().date_naive() - chrono::Duration::days(days - 1))
-        .format("%Y-%m-%d")
-        .to_string();
+    let since = (jiff::ZonedDateTime::now().date() - jiff::Span::new().days(days - 1)).to_string();
     match s.db.steps_by_device(&since) {
         Ok(rows) => {
             // These totals come from the per-minute rollups, so the current
@@ -618,7 +616,7 @@ async fn api_export(State(s): State<Arc<AppState>>, Query(p): Query<ExportParams
     let body = serde_json::to_string(&dump).unwrap_or_default();
     let filename = format!(
         "lifespan-sc110-{}.json",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
+        jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S")
     );
     (
         StatusCode::OK,
@@ -826,7 +824,7 @@ struct DiagParams {
 async fn api_diag(State(s): State<Arc<AppState>>, Query(p): Query<DiagParams>) -> Response {
     let date = p
         .date
-        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        .unwrap_or_else(|| jiff::ZonedDateTime::now().date().to_string());
     let mut diag = s.db.diag_day(&date).unwrap_or_else(|_| json!({}));
     if let Value::Object(ref mut m) = diag {
         m.insert("format".into(), json!("lifespan-sc110-diag"));
@@ -834,11 +832,13 @@ async fn api_diag(State(s): State<Arc<AppState>>, Query(p): Query<DiagParams>) -
         m.insert("app_version".into(), json!(env!("CARGO_PKG_VERSION")));
         m.insert(
             "generated_at".into(),
-            json!(chrono::Local::now().timestamp()),
+            json!(jiff::Timestamp::now().as_second()),
         );
         m.insert(
             "generated_at_iso".into(),
-            json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+            json!(jiff::ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()),
         );
         m.insert("display_unit".into(), json!(s.display_unit()));
         // Samples the plausibility gate stripped a field from since launch.

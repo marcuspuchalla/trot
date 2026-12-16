@@ -76,7 +76,7 @@ impl Rig {
 }
 
 fn today_local() -> String {
-    chrono::Local::now().format("%Y-%m-%d").to_string()
+    jiff::ZonedDateTime::now().date().to_string()
 }
 
 // ---- LifeSpan: request/response frames through the Reader --------------------
