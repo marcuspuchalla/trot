@@ -39,7 +39,7 @@ cargo build
 cargo test --workspace
 ```
 
-You need **Rust 1.85 or newer**. On Linux you also need `libdbus-1-dev` and
+You need **Rust 1.89 or newer**. On Linux you also need `libdbus-1-dev` and
 `pkg-config` — btleplug talks to BlueZ over D-Bus.
 
 You do **not** need a treadmill to work on most of the codebase: the protocol

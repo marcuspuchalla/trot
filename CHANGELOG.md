@@ -16,6 +16,19 @@ commit messages.
 - Integrate the conservative BA09-B step-counter and reconnect fix from the
   0.5.3-pr6.1 test build. The narrowed signature still lacks new hardware validation.
 
+- Building from source now requires Rust 1.89. Update bundled SQLite,
+  JSON, ZIP, URL and runtime dependencies and use Jiff for local dates.
+- Breaking API change (#9). Send the per-launch token on all HTTP reads
+  except health, and as the first text frame on the live WebSocket. The CLI
+  handles this automatically. Update connected clients before upgrading.
+- Preserve a peer's recorded minutes when rolling up local data and prevent
+  overlapping raw samples from doubling the charts (#10).
+- Reject malformed replacement backups before clearing history. Restore
+  archived raw samples even when they predate the normal retention window.
+  Save and clear history under one database lock during a reset.
+- Reconnect after a LifeSpan poll timeout so a delayed reading cannot be
+  recorded under the next metric (#16).
+
 ## 0.5.3-pr6.1
 
 - **PitPat: steps on the SupeRun BA09-B.** This pad (advertises as

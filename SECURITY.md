@@ -39,9 +39,11 @@ token.
   (see docs/drivers/README.md), and it means that even a fully compromised
   local API, or a hostile process holding the token, cannot make the belt
   under your feet do anything.
-- The data directory is created `0700` and `runtime.json` `0600`, so other users
+- On Unix the data directory is set to `0700` and `runtime.json` `0600`, so other users
   on a shared machine can't read your data or drive the API.
-- Every state-changing call requires the per-launch token (`x-sc110-token`).
+- Every API route except the health probe requires the launch token in
+  `x-sc110-token`. WebSockets require it in the first text frame, within
+  five seconds and before any data is sent.
 - Requests must carry a loopback `Host` header, which defeats DNS rebinding.
 - Any browser `Origin` must be on a small allow-list. This covers the `/ws`
   upgrade, which CORS does not.
@@ -61,11 +63,7 @@ the daemon.
 
 **Deliberately not enforced — please don't report these as vulnerabilities:**
 
-- **Read-only endpoints don't require the token.** A process running as your user
-  could equally well open the SQLite file directly, so a token there would be
-  theatre. Your user account is the trust boundary.
-- **`GET /api/scan` triggers a Bluetooth scan without a token.** Same reasoning;
-  it's on the list to become a POST in a future contract-versioned change.
+- Other processes running as your user can read the handshake and database files.
 - **No rate limiting.** It's a loopback service for one user.
 
 **In scope and worth reporting:**

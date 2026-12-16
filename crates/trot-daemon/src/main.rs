@@ -479,10 +479,9 @@ fn runtime() -> Option<(u16, String)> {
     Some((port, token))
 }
 
-fn daemon_port() -> Result<u16> {
-    runtime()
-        .map(|(p, _)| p)
-        .context("no running trot daemon — start it with `trot daemon`")
+// A loopback redirect must never forward the custom token header.
+fn daemon_client() -> ureq::Agent {
+    ureq::AgentBuilder::new().redirects(0).build()
 }
 
 /// (port, token) if a daemon is actually reachable — not just a stale handshake
@@ -492,16 +491,20 @@ fn daemon_port() -> Result<u16> {
 fn live_daemon() -> Option<(u16, String)> {
     let (port, token) = runtime()?;
     // Connection-refused on loopback returns immediately when nothing's listening.
-    ureq::get(&format!("http://127.0.0.1:{port}/api/health"))
+    daemon_client()
+        .get(&format!("http://127.0.0.1:{port}/api/health"))
         .call()
         .ok()
         .map(|_| (port, token))
 }
 
 fn get(path: &str) -> Result<serde_json::Value> {
-    let port = daemon_port()?;
+    let (port, token) =
+        runtime().context("no running trot daemon — start it with `trot daemon`")?;
     let url = format!("http://127.0.0.1:{port}{path}");
-    let resp = ureq::get(&url)
+    let resp = daemon_client()
+        .get(&url)
+        .set("x-sc110-token", &token)
         .call()
         .map_err(|e| anyhow::anyhow!("cannot reach the trot daemon: {e}"))?;
     Ok(resp.into_json()?)
@@ -513,7 +516,8 @@ fn post(path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
     let (port, token) =
         runtime().context("no running trot daemon — start it with `trot daemon`")?;
     let url = format!("http://127.0.0.1:{port}{path}");
-    let resp = ureq::post(&url)
+    let resp = daemon_client()
+        .post(&url)
         .set("x-sc110-token", &token)
         .send_json(body)
         .map_err(|e| anyhow::anyhow!("cannot reach the trot daemon: {e}"))?;
