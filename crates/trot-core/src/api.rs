@@ -7,7 +7,7 @@ use crate::ble;
 use crate::db::{RETENTION_DAYS, ROLLUP_INTERVAL_S};
 use crate::telemetry::{speed_kmh, speed_mph};
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::{
     extract::{
@@ -24,10 +24,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-/// CORS for the Nowhere UI, which loads from Tauri's own asset origin (a
-/// different origin than this loopback daemon). We allow ONLY the Tauri webview
-/// origins — never a website origin — so a page in a normal browser still can't
-/// read responses; writes additionally require the token (see `guard`).
+/// Permit preflights from the native UI and local development servers.
+/// Every private read and write still needs the launch token.
 fn cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _req| {
@@ -40,11 +38,8 @@ fn cors() -> CorsLayer {
         ])
 }
 
-/// Which browser origins may read the loopback API. Production Nowhere loads the
-/// UI from Tauri's own origin; `tauri dev` serves it from a vite dev server on a
-/// dynamic localhost port. Allow both. Safe because a remote site's Origin is its
-/// own domain (never localhost), and state-changing calls still require the
-/// per-launch token plus a loopback Host header (see `guard`).
+/// Allowed browser origins for HTTP and WebSocket requests. Localhost is
+/// shared by unrelated apps, so an allowed origin never authenticates a caller.
 fn is_allowed_origin(origin: &HeaderValue) -> bool {
     let o = match origin.to_str() {
         Ok(s) => s,
@@ -117,12 +112,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/import", post(api_import))
         .route("/ws", get(ws_handler))
-        // Security guard (runs first): rejects non-loopback Host headers
-        // (defeats DNS-rebinding), rejects disallowed browser Origins (covers the
-        // /ws upgrade, which CORS does not), and requires the per-launch token on
-        // state-changing /api calls (stops other local processes / cross-site
-        // writes that could pair BLE devices or wipe the database).
-        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        // Check the loopback host and browser origin before all handlers.
+        // WebSocket clients authenticate inside the upgraded connection.
+        .route_layer(middleware::from_fn_with_state(state.clone(), guard))
         // Body cap bounds memory from a hostile import while still allowing real
         // (multi-MB) backups.
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -165,27 +157,12 @@ async fn guard(State(s): State<Arc<AppState>>, req: Request, next: Next) -> Resp
         }
     }
 
-    // 2. Require the session token on mutating API requests. Reads stay open so
-    //    same-origin GETs work without ceremony; CORS + the Origin guard above
-    //    already prevent cross-site reading of responses. Note this means any
-    //    process running as YOU can read your activity data if it discovers the
-    //    port — which is no worse than it reading the SQLite file directly. Other
-    //    users are kept out by the 0700 data dir / 0600 handshake. See README.
-    let is_write = matches!(
-        *req.method(),
-        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-    );
-    if (is_write && req.uri().path().starts_with("/api/"))
-        || req.uri().path().starts_with("/api/diagnose")
-    {
-        let tok = req
-            .headers()
-            .get("x-sc110-token")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("");
-        if tok.is_empty() || tok != s.token {
-            return (StatusCode::FORBIDDEN, "missing or invalid session token").into_response();
-        }
+    // Private by default, including HEAD, diagnostics, exports and future reads.
+    // The CLI and desktop shell use health to discover a running daemon.
+    let path = req.uri().path();
+    let health = path == "/api/health" && matches!(*req.method(), Method::GET | Method::HEAD);
+    if path.starts_with("/api/") && !health && !authenticated(req.headers(), &s) {
+        return (StatusCode::FORBIDDEN, "missing or invalid session token").into_response();
     }
 
     let mut resp = next.run(req).await;
@@ -208,17 +185,22 @@ async fn api_today(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(s.today_response())
 }
 
-async fn api_health(State(s): State<Arc<AppState>>) -> Json<Value> {
+fn authenticated(headers: &HeaderMap, s: &AppState) -> bool {
+    !s.token.is_empty()
+        && headers.get("x-sc110-token").and_then(|h| h.to_str().ok()) == Some(s.token.as_str())
+}
+
+async fn api_health(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
     // `version` is the engine's own version, which is not the same thing as the
     // app's — desktop ships the engine as a separate sidecar binary that can be
     // older than the app bundling it. Exposing it on the cheapest endpoint (not
     // only in the /api/diag dump) lets a client show both without asking a user
     // to run a diagnostic.
-    Json(json!({
-        "ok": true,
-        "connected": s.is_connected(),
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+    let mut health = json!({"ok": true, "version": env!("CARGO_PKG_VERSION")});
+    if authenticated(&headers, &s) {
+        health["connected"] = json!(s.is_connected());
+    }
+    Json(health)
 }
 
 /// Gracefully disconnect the treadmill and stop the BLE worker, then respond.
@@ -282,7 +264,7 @@ async fn api_analytics(
         Some(r) => r,
         None => return (StatusCode::BAD_REQUEST, "bad resolution").into_response(),
     };
-    if p.range_days <= 0.0 || p.range_days > 365.0 * 5.0 {
+    if !p.range_days.is_finite() || p.range_days <= 0.0 || p.range_days > 365.0 * 5.0 {
         return (StatusCode::BAD_REQUEST, "range_days out of bounds").into_response();
     }
     // Bound the work: `range ÷ resolution` is the number of buckets SQLite has to
@@ -341,7 +323,7 @@ struct TimeOfDayParams {
 
 /// Cumulative walking on a LOCAL `date` up to `until_sod` seconds since that
 /// day's local midnight — for "steps vs the same point on a previous day".
-/// Read-only (no token), served from the durable 1-minute rollups (correct even
+/// Served from the durable 1-minute rollups (correct even
 /// after raw is pruned). `{steps, distance_raw}`; a data-less date is 0, not 404.
 async fn api_timeofday(
     State(s): State<Arc<AppState>>,
@@ -437,6 +419,9 @@ fn default_scan_secs() -> f64 {
 }
 
 async fn api_scan(Query(p): Query<ScanParams>) -> Response {
+    if !p.seconds.is_finite() {
+        return (StatusCode::BAD_REQUEST, "invalid scan duration").into_response();
+    }
     match ble::scan(p.seconds, p.all_devices).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -907,10 +892,21 @@ async fn api_import(
 // ---- WebSocket -------------------------------------------------------------
 
 async fn ws_handler(ws: WebSocketUpgrade, State(s): State<Arc<AppState>>) -> Response {
-    ws.on_upgrade(move |socket| ws_loop(socket, s))
+    ws.max_frame_size(1024)
+        .max_message_size(1024)
+        .on_upgrade(move |socket| ws_loop(socket, s))
 }
 
 async fn ws_loop(mut socket: WebSocket, s: Arc<AppState>) {
+    // Browser sockets cannot set custom headers. Keep credentials out of the
+    // URL and withhold both the snapshot and subscription until authenticated.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()).await;
+    let Ok(Some(Ok(Message::Text(token)))) = first else {
+        return;
+    };
+    if token.is_empty() || token != s.token {
+        return;
+    }
     // Initial snapshot.
     let mut snap = s.snapshot();
     if let Value::Object(ref mut m) = snap {
@@ -931,7 +927,7 @@ async fn ws_loop(mut socket: WebSocket, s: Arc<AppState>) {
                 Err(_) => continue, // lagged; keep going
             },
             incoming = socket.recv() => {
-                if incoming.is_none() { break; }
+                if !matches!(incoming, Some(Ok(Message::Ping(_) | Message::Pong(_)))) { break; }
             }
         }
     }

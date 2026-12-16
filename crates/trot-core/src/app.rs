@@ -25,10 +25,10 @@ pub struct AppState {
     /// Displayed speed/distance unit ("km/h" or "mph"). Runtime-settable from the
     /// setup wizard / settings, so it's behind a lock.
     display_unit: Mutex<String>,
-    /// Random per-launch token required on state-changing /api calls. The daemon
+    /// Random per-launch token for private API requests and the live stream. The daemon
     /// publishes it (with the port) in the handshake file so the CLI / Nowhere can
     /// send it; it stops other local processes and cross-site requests from driving
-    /// the loopback API. Enforced by the request `guard` in `api.rs`.
+    /// the loopback API. Enforced in `api.rs`.
     pub token: String,
     pub diagnostics: Arc<crate::diagnostics::Capture>,
     pub diagnostic_inventory: Mutex<Option<Value>>,

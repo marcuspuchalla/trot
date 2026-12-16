@@ -194,6 +194,7 @@ async fn lifespan_session_end_to_end_through_storage_api_and_rollup() {
                 .method("GET")
                 .uri("/api/today")
                 .header("host", "127.0.0.1:1")
+                .header("x-sc110-token", &rig.state.token)
                 .body(Body::empty())
                 .unwrap(),
         )

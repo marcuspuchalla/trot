@@ -36,6 +36,8 @@ fn exercise(old_engine: bool) {
                 }
                 Err(e) => panic!("{e}"),
             };
+            // Accepted sockets can inherit the nonblocking listener on macOS.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
