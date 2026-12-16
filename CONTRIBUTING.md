@@ -132,6 +132,12 @@ URL. The automated check catches a missing version-2 checkbox; it cannot prove
 identity, employer authority or ownership. Review additional commit authors and
 third-party provenance manually. Never tick another contributor's box.
 
+The check runs on the ordinary pull request event. A PR can change its own
+workflow, so review workflow edits and verify the author's statement directly.
+To recheck a PR using the workflow on `main`, open **Actions → Contributor
+agreement → Run workflow**, select `main` and enter the PR number. This checks
+the current description and leaves the original PR and run history unchanged.
+
 If these terms do not suit you, an issue or `trot diagnose` hardware report is
 still welcome; a diagnostic report does not require a code-contribution CLA.
 
