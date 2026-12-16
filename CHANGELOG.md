@@ -24,6 +24,8 @@ commit messages.
 - Reject malformed replacement backups before clearing history. Restore
   archived raw samples even when they predate the normal retention window.
   Save and clear history under one database lock during a reset.
+- Reconnect after a LifeSpan poll timeout so a delayed reading cannot be
+  recorded under the next metric (#16).
 
 ## 0.5.3-pr6.1
 
