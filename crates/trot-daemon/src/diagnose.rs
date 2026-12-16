@@ -113,7 +113,8 @@ fn checkpoint(file: &mut std::fs::File, report: &Value) -> Result<()> {
     Ok(())
 }
 fn request(port: u16, token: &str, method: &str, path: &str) -> ureq::Request {
-    ureq::request(method, &format!("http://127.0.0.1:{port}{path}"))
+    super::daemon_client()
+        .request(method, &format!("http://127.0.0.1:{port}{path}"))
         .set("x-sc110-token", token)
         .timeout(Duration::from_secs(10))
 }
