@@ -19,6 +19,11 @@ commit messages.
 - Breaking API change (#9). Send the per-launch token on all HTTP reads
   except health, and as the first text frame on the live WebSocket. The CLI
   handles this automatically. Update connected clients before upgrading.
+- Preserve a peer's recorded minutes when rolling up local data and prevent
+  overlapping raw samples from doubling the charts (#10).
+- Reject malformed replacement backups before clearing history. Restore
+  archived raw samples even when they predate the normal retention window.
+  Save and clear history under one database lock during a reset.
 
 ## 0.5.3-pr6.1
 

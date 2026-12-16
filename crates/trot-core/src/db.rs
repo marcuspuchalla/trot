@@ -115,9 +115,7 @@ pub const ROLLUP_INTERVAL_S: f64 = 60.0;
 
 const ROLLUP_RESOLUTION_S: i64 = 60;
 const ROLLUP_KIND: &str = "samples_1m";
-/// Raw samples older than this are never (re)inserted by `import_dump` — a
-/// belt-and-braces guard so a stale peer or an old full backup can't refill
-/// pruned history behind the retention loop. Matches the engine's 7-day window.
+/// Raw sample age limit for merges from peers. Replacements retain the archive.
 const IMPORT_MAX_RAW_AGE_S: f64 = 7.0 * 86400.0;
 /// How far before `last_rolled` the de-glitch walk re-reads samples purely to
 /// establish the previous-value context (so the first new bucket's increment
@@ -666,6 +664,131 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
+/// Replacement deletes the current tables. Never interpret a missing collection,
+/// bad row or dangling reference as permission to discard part of a backup.
+/// Older dumps may omit raw samples, rollups and speed marks.
+fn validate_replacement(dump: &Value) -> Result<()> {
+    use anyhow::ensure;
+    let mut ids = std::collections::HashSet::new();
+    ensure!(dump["sessions"].is_array(), "missing session list");
+    ensure!(
+        dump.get("include_raw").is_none_or(Value::is_boolean),
+        "invalid raw flag"
+    );
+    if dump["include_raw"] == true {
+        ensure!(dump["samples"].is_array(), "missing raw samples");
+    }
+    for (table, counters) in [
+        (
+            "sessions",
+            &[
+                "start_steps",
+                "start_duration_s",
+                "steps_end",
+                "duration_s_end",
+                "distance_raw_end",
+                "calories_end",
+                "speed_raw_last",
+                "steps_total",
+                "duration_s_total",
+                "distance_raw_total",
+                "calories_total",
+            ][..],
+        ),
+        (
+            "samples",
+            &[
+                "steps",
+                "duration_s",
+                "speed_raw",
+                "distance_raw",
+                "calories",
+                "status",
+            ][..],
+        ),
+        (
+            "rollups_1m",
+            &[
+                "steps_delta",
+                "distance_raw_delta",
+                "calories_delta",
+                "duration_s_delta",
+                "speed_raw_min",
+                "speed_raw_max",
+                "running_samples",
+                "total_samples",
+            ][..],
+        ),
+        ("speed_marks", &[][..]),
+    ] {
+        let Some(collection) = dump.get(table) else {
+            continue;
+        };
+        let rows = collection
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("invalid {table} list"))?;
+        for (index, row) in rows.iter().enumerate() {
+            ensure!(row.is_object(), "invalid {table} row {index}");
+            for &field in counters {
+                let value = &row[field];
+                ensure!(
+                    value.is_null() || value.as_u64().is_some_and(|n| n <= u32::MAX as u64),
+                    "invalid {table} {field} at row {index}"
+                );
+            }
+            if table == "sessions" {
+                ensure!(
+                    row["started_ts"].is_number(),
+                    "missing session start at row {index}"
+                );
+                if !row["id"].is_null() {
+                    let id = row["id"]
+                        .as_i64()
+                        .ok_or_else(|| anyhow::anyhow!("invalid session id"))?;
+                    ensure!(ids.insert(id), "duplicate session id");
+                }
+                ensure!(
+                    row["ended_ts"].is_null() || row["ended_ts"].is_number(),
+                    "invalid session end"
+                );
+                for key in ["local_date", "display_unit", "closed_reason", "source"] {
+                    ensure!(
+                        row[key].is_null() || row[key].is_string(),
+                        "invalid session {key}"
+                    );
+                }
+                continue;
+            }
+            if table == "rollups_1m" {
+                ensure!(row["bucket_ts"].is_i64(), "invalid bucket at row {index}");
+                ensure!(
+                    row["speed_raw_avg"].is_null() || row["speed_raw_avg"].is_number(),
+                    "invalid speed average"
+                );
+            } else {
+                ensure!(
+                    row["ts"].is_number(),
+                    "invalid {table} timestamp at row {index}"
+                );
+            }
+            if table == "speed_marks" {
+                ensure!(
+                    row["set_speed"].is_number(),
+                    "invalid speed mark at row {index}"
+                );
+            } else if !row["session_id"].is_null() {
+                ensure!(
+                    row["session_id"]
+                        .as_i64()
+                        .is_some_and(|id| ids.contains(&id)),
+                    "unknown session in {table} at row {index}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -1138,10 +1261,10 @@ impl Db {
                 "SELECT CAST(strftime('%H', datetime(r.bucket_ts, 'unixepoch', 'localtime')) AS INTEGER) AS hour,
                         COALESCE(SUM(r.steps_delta), 0)
                  FROM sample_rollups_1m r JOIN sessions se ON se.id = r.session_id
-                 WHERE se.local_date = ? AND r.bucket_ts < ?
+                 WHERE se.local_date = ? AND (r.bucket_ts < ? OR se.source != ?)
                  GROUP BY hour",
             )?;
-            let mut rows = rstmt.query(params![local_date_s, floor as i64])?;
+            let mut rows = rstmt.query(params![local_date_s, floor as i64, this_device()])?;
             while let Some(r) = rows.next()? {
                 let h: i64 = r.get(0)?;
                 buckets[h.clamp(0, 23) as usize] += r.get::<_, i64>(1)?;
@@ -1156,9 +1279,12 @@ impl Db {
                 "SELECT s.ts, s.steps
                  FROM samples s JOIN sessions se ON se.id = s.session_id
                  WHERE se.local_date = ? AND s.steps IS NOT NULL
+                   AND (se.source IS NULL OR se.source = ? OR se.id NOT IN (
+                       SELECT session_id FROM sample_rollups_1m WHERE session_id IS NOT NULL
+                   ))
                  ORDER BY s.ts, s.id",
             )?;
-            let mut rows = sstmt.query(params![local_date_s])?;
+            let mut rows = sstmt.query(params![local_date_s, this_device()])?;
             while let Some(r) = rows.next()? {
                 samples.push((r.get(0)?, r.get(1)?));
             }
@@ -1172,10 +1298,34 @@ impl Db {
             .collect())
     }
 
-    /// Wipe every data table (sessions, samples, rollups, speed marks, rollup
-    /// state). Used by the "reset to empty" flow after a snapshot has been saved.
+    /// Keep a single database lock from reading the first table until commit.
+    /// No sample may land between saving a snapshot and deleting its contents.
+    pub(crate) fn snapshot_and_reset(&self, path: &Path) -> Result<(usize, usize)> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dump = Self::export_locked(&tx, true, None)?;
+        validate_replacement(&dump)?;
+        let count = |k: &str| dump[k].as_array().map_or(0, Vec::len);
+        anyhow::ensure!(
+            ["sessions", "samples", "rollups_1m", "speed_marks"].iter().any(|k| count(k) > 0),
+            "nothing to reset — the database is already empty (use restore to recover a prior snapshot)"
+        );
+        crate::config::atomic_write(path, &serde_json::to_vec(&dump)?)?;
+        Self::clear_tables(&tx)?;
+        tx.commit()?;
+        Ok((count("sessions"), count("samples")))
+    }
+
+    /// Wipe every data table in one transaction.
     pub fn wipe_all(&self) -> Result<()> {
-        let c = self.conn();
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        Self::clear_tables(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn clear_tables(c: &Connection) -> Result<()> {
         c.execute_batch(
             "DELETE FROM samples;
              DELETE FROM sample_rollups_1m;
@@ -1392,6 +1542,8 @@ impl Db {
                 );
                 Self::accumulate_sum(&c, &roll_sql, start_ts, end_ts, &mut merged)?;
 
+                // The floor belongs to this recorder. Imported minutes are already
+                // included above, even if they are newer than our local floor.
                 // Raw tail (at/after the floor): de-glitch it the SAME way the
                 // rollup writer does, instead of the old `MAX(col) - MIN(col)` per
                 // bucket — that let a single stale frame (e.g. 346 wedged between
@@ -1411,12 +1563,15 @@ impl Db {
                 let mut samples: Vec<(f64, i64)> = Vec::new();
                 {
                     let raw_sql = format!(
-                        "SELECT s.ts, {col} FROM samples s
-                         WHERE s.ts >= ? AND s.ts < ? AND {col} IS NOT NULL AND s.session_id IS NOT NULL
+                        "SELECT s.ts, {col} FROM samples s JOIN sessions se ON se.id = s.session_id
+                         WHERE s.ts >= ? AND s.ts < ? AND {col} IS NOT NULL
+                           AND (se.source IS NULL OR se.source = ? OR se.id NOT IN (
+                               SELECT session_id FROM sample_rollups_1m WHERE session_id IS NOT NULL
+                           ))
                          ORDER BY s.ts, s.id"
                     );
                     let mut stmt = c.prepare(&raw_sql)?;
-                    let mut rows = stmt.query(params![effective_start, end_ts])?;
+                    let mut rows = stmt.query(params![effective_start, end_ts, this_device()])?;
                     while let Some(r) = rows.next()? {
                         samples.push((r.get(0)?, r.get(1)?));
                     }
@@ -1455,6 +1610,8 @@ impl Db {
                 let raw_sql = format!(
                     "SELECT {raw_bucket} AS bucket_ts, SUM(speed_raw) AS sum_v, COUNT(*) AS n
                      FROM samples s WHERE s.ts >= ? AND s.ts < ? AND speed_raw IS NOT NULL AND speed_raw > 0
+                       AND NOT EXISTS (SELECT 1 FROM sample_rollups_1m r WHERE r.session_id=s.session_id
+                                       AND r.bucket_ts=CAST(s.ts AS INTEGER)/60*60)
                      GROUP BY bucket_ts"
                 );
                 let roll_sql = format!(
@@ -1492,7 +1649,10 @@ impl Db {
                 //   keeps that judgement authoritative here too.
                 let raw_sql = format!(
                     "SELECT {raw_bucket} AS bucket_ts, SUM(CASE WHEN status = 3 THEN 1 ELSE 0 END) * {SAMPLE_INTERVAL_S} AS value
-                     FROM samples s WHERE s.ts >= ? AND s.ts < ? AND s.session_id IS NOT NULL GROUP BY bucket_ts"
+                     FROM samples s WHERE s.ts >= ? AND s.ts < ? AND s.session_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM sample_rollups_1m r WHERE r.session_id=s.session_id
+                                       AND r.bucket_ts=CAST(s.ts AS INTEGER)/60*60)
+                     GROUP BY bucket_ts"
                 );
                 let roll_sql = format!(
                     "SELECT {roll_bucket} AS bucket_ts, SUM(running_samples) * {SAMPLE_INTERVAL_S} AS value
@@ -1700,11 +1860,12 @@ impl Db {
         let seed_of = |col: &str| -> Result<Option<i64>> {
             Ok(c.query_row(
                 &format!(
-                    "SELECT s.{col} FROM samples s
-                     WHERE s.ts <= ? AND s.{col} IS NOT NULL AND s.session_id IS NOT NULL
+                    "SELECT s.{col} FROM samples s JOIN sessions se ON se.id = s.session_id
+                     WHERE s.ts <= ? AND s.{col} IS NOT NULL
+                       AND (se.source IS NULL OR se.source = ?)
                      ORDER BY s.ts DESC, s.id DESC LIMIT 1"
                 ),
-                params![deglitch_start],
+                params![deglitch_start, this_device()],
                 |r| r.get(0),
             )
             .optional()?)
@@ -1737,12 +1898,13 @@ impl Db {
                     -- BeltState::Other's rustdoc in drivers/mod.rs.
                     SUM(CASE WHEN s.status = 3 THEN 1 ELSE 0 END) AS running_samples,
                     COUNT(*) AS total_samples
-             FROM samples s WHERE s.ts >= ? AND s.ts < ? AND s.session_id IS NOT NULL
+             FROM samples s JOIN sessions se ON se.id = s.session_id
+             WHERE s.ts >= ? AND s.ts < ? AND (se.source IS NULL OR se.source = ?)
              GROUP BY bucket_ts, s.session_id"
         );
         let mut agg = c.prepare(&agg_sql)?;
         let groups: Vec<RollupRow> = agg
-            .query_map(params![agg_start, agg_end], |r| {
+            .query_map(params![agg_start, agg_end, this_device()], |r| {
                 let bucket_ts: i64 = r.get(0)?;
                 let session_id: Option<i64> = r.get(1)?;
                 let key = (bucket_ts, session_id.unwrap_or(0));
@@ -1871,7 +2033,10 @@ impl Db {
     /// rollups is missing however much walking has happened since the rollup
     /// loop last ran, and reads low by exactly that much.
     pub fn export_since(&self, include_raw: bool, raw_since: Option<f64>) -> Result<Value> {
-        let c = self.conn();
+        Self::export_locked(&self.conn(), include_raw, raw_since)
+    }
+
+    fn export_locked(c: &Connection, include_raw: bool, raw_since: Option<f64>) -> Result<Value> {
         // A dump is how our sessions reach every other device, and they will sum
         // the banked columns verbatim. Refresh the still-open one first (its last
         // minute is not rolled up yet) so a mid-walk push is exact rather than a
@@ -1880,19 +2045,18 @@ impl Db {
             let mut stmt = c.prepare("SELECT id FROM sessions WHERE ended_ts IS NULL")?;
             let ids = stmt
                 .query_map([], |r| r.get::<_, i64>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<_>>()?;
             ids
         };
         for sid in open_ids {
-            bank_session_totals(&c, sid)?;
+            bank_session_totals(c, sid)?;
         }
-        let sessions = rows_as_json(&c, "SELECT * FROM sessions ORDER BY id")?;
+        let sessions = rows_as_json(c, "SELECT * FROM sessions ORDER BY id")?;
         let rollups = rows_as_json(
-            &c,
+            c,
             "SELECT * FROM sample_rollups_1m ORDER BY bucket_ts, session_id",
         )?;
-        let speed_marks = rows_as_json(&c, "SELECT * FROM speed_marks ORDER BY id")?;
+        let speed_marks = rows_as_json(c, "SELECT * FROM speed_marks ORDER BY id")?;
         let mut out = json!({
             "format": "lifespan-sc110-dump",
             "version": 2,
@@ -1911,11 +2075,11 @@ impl Db {
         if include_raw {
             let samples = match raw_since {
                 Some(ts) => rows_as_json_p(
-                    &c,
+                    c,
                     "SELECT * FROM samples WHERE ts >= ? ORDER BY id",
                     params![ts],
                 )?,
-                None => rows_as_json(&c, "SELECT * FROM samples ORDER BY id")?,
+                None => rows_as_json(c, "SELECT * FROM samples ORDER BY id")?,
             };
             out["samples"] = json!(samples);
         }
@@ -1940,6 +2104,9 @@ impl Db {
         }
         if mode != "merge" && mode != "replace" {
             anyhow::bail!("mode must be 'merge' or 'replace', got {mode}");
+        }
+        if mode == "replace" {
+            validate_replacement(dump)?;
         }
         // Who produced this dump. A device is the sole authority on the sessions
         // IT recorded, so rows carrying that source may be UPDATED here rather
@@ -1973,10 +2140,8 @@ impl Db {
             .and_then(|v| v.as_array())
             .unwrap_or(&empty);
 
-        // Belt-and-braces retention guard: never let an import (a stale peer or an
-        // old full backup) resurrect raw samples older than the live retention
-        // window. Rollups and sessions still merge fully — only ancient RAW is
-        // dropped, because that is the payload the prune loop is meant to shed.
+        // Merge can receive stale peer data. An explicit replacement must
+        // restore every supplied sample, including historical archives.
         let raw_cutoff = now_ts() - IMPORT_MAX_RAW_AGE_S;
 
         let mut counts = serde_json::Map::new();
@@ -2007,11 +2172,7 @@ impl Db {
         let mut c = self.conn();
         let tx = c.transaction()?;
         if mode == "replace" {
-            tx.execute("DELETE FROM sample_rollups_1m", [])?;
-            tx.execute("DELETE FROM samples", [])?;
-            tx.execute("DELETE FROM sessions", [])?;
-            tx.execute("DELETE FROM speed_marks", [])?;
-            tx.execute("DELETE FROM rollup_state", [])?;
+            Self::clear_tables(&tx)?;
         }
 
         let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
@@ -2028,8 +2189,10 @@ impl Db {
             if mode == "merge" {
                 let existing: Option<i64> = tx
                     .query_row(
-                        "SELECT id FROM sessions WHERE started_ts = ?",
-                        params![started_ts],
+                        // Different recorders can start at the same instant.
+                        // A peer may only update a session from that same source.
+                        "SELECT id FROM sessions WHERE started_ts = ? AND source IS ?",
+                        params![started_ts, str_of(s, "source")],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -2130,8 +2293,7 @@ impl Db {
                 Some(t) => t,
                 None => continue,
             };
-            // Never re-insert raw older than the retention window (both modes).
-            if ts < raw_cutoff {
+            if mode == "merge" && ts < raw_cutoff {
                 bump(&mut counts, "skipped_old_samples");
                 continue;
             }
@@ -2305,9 +2467,12 @@ impl Db {
             let mut stmt = c.prepare(
                 "SELECT s.ts, s.steps, s.distance_raw
                  FROM samples s JOIN sessions se ON se.id = s.session_id
-                 WHERE se.local_date = ? AND s.ts <= ? ORDER BY s.ts, s.id",
+                 WHERE se.local_date = ? AND s.ts <= ? AND (se.source IS NULL OR se.source = ? OR se.id NOT IN (
+                       SELECT session_id FROM sample_rollups_1m WHERE session_id IS NOT NULL
+                   ))
+                 ORDER BY s.ts, s.id",
             )?;
-            let mut rows = stmt.query(params![date, end])?;
+            let mut rows = stmt.query(params![date, end, this_device()])?;
             while let Some(r) = rows.next()? {
                 let ts: f64 = r.get(0)?;
                 if let Some(v) = r.get::<_, Option<i64>>(1)? {
@@ -2533,6 +2698,162 @@ mod tests {
 
     fn mem() -> Db {
         Db::open(":memory:").unwrap()
+    }
+
+    #[test]
+    fn imported_minute_survives_repeat_import_and_follower_rollups() {
+        set_test_device("follower");
+        let db = Db::open(":memory:").unwrap();
+        let day = local_date(now_ts() - 86400.);
+        let t = local_midnight(&day).unwrap() + 3600.;
+        let peer = json!({
+            "format": "lifespan-sc110-dump", "version": 2, "origin": "walker",
+            "sessions": [{"id": 1, "source": "walker", "started_ts": t,
+                "ended_ts": t + 59., "local_date": day, "steps_total": 290}],
+            "samples": [
+                {"session_id": 1, "ts": t + 1., "steps": 0, "status": 3},
+                {"session_id": 1, "ts": t + 50., "steps": 290, "status": 3}
+            ],
+            "rollups_1m": [{"session_id": 1, "bucket_ts": t as i64,
+                "steps_delta": 290, "running_samples": 60, "total_samples": 60}]
+        });
+        db.import_dump(&peer, "merge").unwrap();
+        for cycle in 0..=2 {
+            if cycle > 0 {
+                db.rollup_samples_at(t + cycle as f64 * 120.).unwrap();
+            }
+            let chart = db.timeseries("steps", 60, t, t + 60.).unwrap();
+            let steps: f64 = chart.iter().map(|b| b["value"].as_f64().unwrap()).sum();
+            let by_time = db.timeofday_totals(&day, 7200).unwrap();
+            let dump = db.export_all(false).unwrap();
+            assert_eq!(dump["rollups_1m"].as_array().unwrap().len(), 1);
+            assert_eq!(dump["rollups_1m"][0]["steps_delta"], 290, "cycle {cycle}");
+            assert_eq!(steps, 290., "chart at cycle {cycle}");
+            assert_eq!(by_time["steps"], 290, "time of day at cycle {cycle}");
+            let hours = db.hourly_steps(&day).unwrap();
+            assert_eq!(
+                hours
+                    .iter()
+                    .map(|h| h["steps"].as_i64().unwrap())
+                    .sum::<i64>(),
+                290
+            );
+            let duration = db.timeseries("duration_running_s", 60, t, t + 60.).unwrap();
+            assert_eq!(duration[0]["value"], 60.0);
+            if cycle == 1 {
+                db.import_dump(&peer, "merge").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_peer_without_rollups_still_has_a_raw_chart() {
+        set_test_device("follower");
+        let db = mem();
+        let day = local_date(now_ts() - 86400.);
+        let t = local_midnight(&day).unwrap() + 3600.;
+        let peer = json!({
+            "format": "lifespan-sc110-dump", "version": 1,
+            "sessions": [{"id": 1, "source": "walker", "started_ts": t, "local_date": day}],
+            "samples": [
+                {"session_id": 1, "ts": t + 1., "steps": 0},
+                {"session_id": 1, "ts": t + 50., "steps": 25}
+            ]
+        });
+        db.import_dump(&peer, "merge").unwrap();
+        assert_eq!(
+            db.timeseries("steps", 60, t, t + 60.).unwrap()[0]["value"],
+            25.
+        );
+        assert_eq!(db.timeofday_totals(&day, 7200).unwrap()["steps"], 25);
+    }
+
+    #[test]
+    fn peers_starting_at_the_same_instant_keep_separate_sessions() {
+        let db = mem();
+        for (recorder, steps) in [("A", 111), ("B", 222), ("B", 333)] {
+            let input = json!({"format": "lifespan-sc110-dump", "version": 2, "origin": recorder,
+                "sessions": [{"id": 1, "source": recorder, "started_ts": 1000., "ended_ts": 1100.,
+                    "local_date": "1970-01-01", "steps_total": steps}]});
+            db.import_dump(&input, "merge").unwrap();
+        }
+        let dump = db.export_all(false).unwrap();
+        assert_eq!(dump["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(dump["sessions"][0]["steps_total"], 111);
+        assert_eq!(dump["sessions"][1]["steps_total"], 333);
+    }
+
+    #[test]
+    fn reset_keeps_live_rows_on_error_and_preserves_a_good_snapshot() {
+        let db = mem();
+        let path = std::env::temp_dir().join(format!("trot-reset-{}", uuid::Uuid::new_v4()));
+        db.insert_speed_mark(2., "km/h").unwrap();
+        assert!(db
+            .snapshot_and_reset(&path.join("missing/snapshot.json"))
+            .is_err());
+        assert_eq!(
+            db.export_all(true).unwrap()["speed_marks"][0]["set_speed"],
+            2.
+        );
+        assert_eq!(db.snapshot_and_reset(&path).unwrap(), (0, 0));
+        assert!(db.snapshot_and_reset(&path).is_err());
+        let snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(snapshot["speed_marks"][0]["set_speed"], 2.);
+        assert_eq!(db.export_all(true).unwrap()["speed_marks"], json!([]));
+        db.import_dump(&snapshot, "replace").unwrap();
+        assert_eq!(
+            db.export_all(true).unwrap()["speed_marks"][0]["set_speed"],
+            2.
+        );
+    }
+
+    #[test]
+    fn malformed_replacement_preserves_every_table() {
+        let db = Db::open(":memory:").unwrap();
+        let t = (now_ts() / 60.).floor() * 60. - 600.;
+        let sid = db.open_session(t, "km/h", None, None, None).unwrap();
+        db.insert_sample(Some(sid), t + 5., Some(83), None, None, None, None, Some(3))
+            .unwrap();
+        db.insert_speed_mark(2., "km/h").unwrap();
+        db.rollup_samples_at(t + 120.).unwrap();
+        let before = db.export_all(true).unwrap();
+        for malformed in [
+            json!({"format": "lifespan-sc110-dump", "version": 2}),
+            json!({"sessions": null}),
+            json!({"sessions": [{}]}),
+            json!({"sessions": [{"id":1, "started_ts":1}, {"id":1,"started_ts":2}]}),
+            json!({"samples": "corrupt"}),
+            json!({"samples": [{"session_id": 404, "ts": t}]}),
+            json!({"samples": [{"session_id": sid, "ts": t, "steps": "broken"}]}),
+            json!({"rollups_1m": [{}]}),
+            json!({"speed_marks": [{"ts":t}]}),
+        ] {
+            let mut input = before.clone();
+            if malformed.get("format").is_some() {
+                input = malformed;
+            } else {
+                input
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(malformed.as_object().unwrap().clone());
+            }
+            assert!(db.import_dump(&input, "replace").is_err(), "{input}");
+            let after = db.export_all(true).unwrap();
+            for table in ["sessions", "samples", "rollups_1m", "speed_marks"] {
+                assert_eq!(before[table], after[table], "{table}");
+            }
+        }
+        let t = t - 30. * 86400.;
+        let legacy = json!({"format":"lifespan-sc110-dump", "version":1,
+            "sessions":[{"id":42, "started_ts":t}], "samples":[{"session_id":42, "ts":t, "steps":8}]});
+        db.import_dump(&legacy, "replace").unwrap();
+        let restored = db.export_all(true).unwrap();
+        assert_eq!(restored["samples"][0]["steps"], 8);
+        assert_eq!(
+            restored["samples"][0]["session_id"],
+            restored["sessions"][0]["id"]
+        );
     }
 
     /// The invariant the whole "following" feature rests on: two devices that
