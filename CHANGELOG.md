@@ -9,6 +9,9 @@ commit messages.
 
 ## Unreleased
 
+- Ignore pairs of stale counter readings when the next sample returns to
+  the prior series. Keep genuine resets and reconnect increments (#11).
+
 <!-- Nothing yet. Write what changed here; a release cannot be cut from an empty section. -->
 
 ## 0.5.2
