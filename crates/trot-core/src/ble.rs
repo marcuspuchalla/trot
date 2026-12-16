@@ -44,6 +44,7 @@ fn advertisement(name: &str, services: &[uuid::Uuid]) -> Advertisement {
 /// all_devices). "Treadmill-looking" is decided by the driver registry, so a
 /// newly added driver's devices show up here with no extra wiring.
 pub async fn scan(seconds: f64, all_devices: bool) -> Result<serde_json::Value> {
+    anyhow::ensure!(seconds.is_finite(), "invalid scan duration");
     let seconds = seconds.clamp(1.0, 15.0);
     let adapter = first_adapter().await?;
     adapter.start_scan(ScanFilter::default()).await?;

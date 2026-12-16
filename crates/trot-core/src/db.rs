@@ -116,9 +116,7 @@ pub const ROLLUP_INTERVAL_S: f64 = 60.0;
 
 const ROLLUP_RESOLUTION_S: i64 = 60;
 const ROLLUP_KIND: &str = "samples_1m";
-/// Raw samples older than this are never (re)inserted by `import_dump` — a
-/// belt-and-braces guard so a stale peer or an old full backup can't refill
-/// pruned history behind the retention loop. Matches the engine's 7-day window.
+/// Limit raw retention during sync. Explicit archive imports retain older samples.
 const IMPORT_MAX_RAW_AGE_S: f64 = 7.0 * 86400.0;
 /// How far before `last_rolled` the de-glitch walk re-reads samples purely to
 /// establish the previous-value context (so the first new bucket's increment
@@ -252,6 +250,16 @@ fn recorded_here(recorder: Option<&str>, source: Option<&str>, legacy: &str) -> 
 fn legacy_uid(source: &str, ts: f64) -> String {
     format!("legacy:{}:{}:{}", source.len(), source, ts)
 }
+fn import_uid(row: &Value, origin: Option<&str>, ts: f64) -> String {
+    row["session_uid"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let source = row["source"].as_str().or(origin.filter(|v| !v.is_empty()));
+            legacy_uid(source.unwrap_or(&this_device()), ts)
+        })
+}
+
 fn import_identity(c: &Connection, s: &Value, sid: i64, uid: &str) -> Result<()> {
     c.execute("UPDATE sessions SET session_uid=?,recorder_id=?,treadmill_id=?,reporting_timezone=?,revision=?,updated_at=?,received_at=?,continuation_uid=?,counter_seed=? WHERE id=?",
         params![uid,s["recorder_id"].as_str(),s["treadmill_id"].as_str(),s["reporting_timezone"].as_str(),
@@ -343,6 +351,61 @@ fn raw_day_points(c: &Connection, date: &str) -> Result<Vec<(f64, i64, [i64; 4])
     out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     Ok(out)
 }
+// A pre-banking archive can contain only raw readings for a walk. Compute
+// missing totals once, before retention can discard them. Keep counters
+// separate by recorder and treadmill, and never replace a recorder's verdict.
+fn fill_legacy_totals(
+    c: &Connection,
+    date: &str,
+    source: Option<&str>,
+    treadmill: Option<&str>,
+) -> Result<()> {
+    let mut stmt = c.prepare(
+        "SELECT s.session_id,s.steps,s.duration_s,s.distance_raw,s.calories
+         FROM samples s JOIN sessions se ON se.id=s.session_id
+         WHERE se.local_date=? AND se.received_at IS NOT NULL AND se.recorder_id IS NULL
+         AND se.source IS ? AND se.treadmill_id IS ? ORDER BY s.ts,s.id",
+    )?;
+    let mut rows = stmt.query(params![date, source, treadmill])?;
+    let mut points = Vec::new();
+    while let Some(row) = rows.next()? {
+        points.push((
+            row.get::<_, i64>(0)?,
+            [
+                row.get::<_, Option<i64>>(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ],
+        ));
+    }
+    let mut totals = std::collections::HashMap::<i64, [i64; 4]>::new();
+    for metric in 0..4 {
+        let series: Vec<_> = points
+            .iter()
+            .filter_map(|(id, values)| values[metric].map(|v| (*id, v)))
+            .collect();
+        let values: Vec<_> = series.iter().map(|(_, v)| *v).collect();
+        trot_accounting::increments(
+            &values,
+            trot_accounting::METRICS[metric].0,
+            10,
+            None,
+            |i, d| totals.entry(series[i].0).or_default()[metric] += d,
+        );
+    }
+    for (id, t) in totals {
+        c.execute(
+            "UPDATE sessions SET steps_total=COALESCE(steps_total,?),
+             duration_s_total=COALESCE(duration_s_total,?),distance_raw_total=COALESCE(distance_raw_total,?),
+             calories_total=COALESCE(calories_total,?)
+             WHERE id=? AND steps_end IS NULL AND steps_total IS NULL
+             AND NOT EXISTS(SELECT 1 FROM sample_rollups_1m WHERE session_id=sessions.id)",
+            params![t[0],t[1],t[2],t[3],id])?;
+    }
+    Ok(())
+}
+
 fn day_session_totals(
     c: &Connection,
     date: &str,
@@ -499,18 +562,20 @@ fn write_banked_totals(c: &Connection, sid: i64, t: SessionTotals) -> Result<()>
 
 /// Unix timestamp of local midnight for a "YYYY-MM-DD" date string, using the
 /// same local timezone the rest of the engine derives `local_date` in. `None`
-/// if the string doesn't parse (or the wall-clock is ambiguous, e.g. a DST gap).
+/// if the date is invalid or outside the supported range.
 fn local_midnight(date: &str) -> Option<f64> {
     crate::calendar::cutoff(date, 0)
 }
 
+pub(crate) fn parse_local_date(date: &str) -> Option<jiff::civil::Date> {
+    let d = date.parse::<jiff::civil::Date>().ok()?;
+    (d.to_string() == date).then_some(d)
+}
+
 /// Human-readable local timestamp for diagnostic dumps ("YYYY-MM-DD HH:MM:SS").
-fn iso_local(ts: f64) -> String {
-    use chrono::{Local, TimeZone};
-    Local
-        .timestamp_opt(ts as i64, 0)
-        .single()
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+pub(crate) fn iso_local(ts: f64) -> String {
+    crate::calendar::local_time(ts)
+        .map(|d| d.strftime("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_default()
 }
 
@@ -549,6 +614,193 @@ pub struct Session {
 
 pub struct Db {
     conn: Mutex<Connection>,
+}
+
+/// Replacement deletes the current tables. Never interpret a missing collection,
+/// bad row or dangling reference as permission to discard part of a backup.
+/// Older dumps may omit raw samples, rollups and speed marks.
+fn validate_archive(dump: &Value) -> Result<()> {
+    use anyhow::ensure;
+    let mut ids = std::collections::HashSet::new();
+    let mut identities = std::collections::HashSet::new();
+    if let Some(deletions) = dump.get("deleted_sessions") {
+        for tomb in deletions
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("invalid deletion list"))?
+        {
+            let uid = tomb["session_uid"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("missing deletion identity"))?;
+            ensure!(
+                identities.insert(uid.to_owned()),
+                "duplicate deletion identity"
+            );
+            ensure!(
+                tomb["recorder_id"].is_null()
+                    || tomb["recorder_id"].as_str().is_some_and(|s| !s.is_empty()),
+                "invalid deletion recorder"
+            );
+            ensure!(
+                tomb["revision"]
+                    .as_i64()
+                    .is_some_and(|r| (1..i64::MAX).contains(&r)),
+                "invalid deletion revision"
+            );
+            ensure!(tomb["deleted_at"].is_number(), "invalid deletion timestamp");
+        }
+    }
+    ensure!(dump["sessions"].is_array(), "missing session list");
+    ensure!(
+        dump.get("include_raw").is_none_or(Value::is_boolean),
+        "invalid raw flag"
+    );
+    if dump["include_raw"] == true {
+        ensure!(dump["samples"].is_array(), "missing raw samples");
+    }
+    for (table, counters) in [
+        (
+            "sessions",
+            &[
+                "start_steps",
+                "start_duration_s",
+                "steps_end",
+                "duration_s_end",
+                "distance_raw_end",
+                "calories_end",
+                "speed_raw_last",
+                "steps_total",
+                "duration_s_total",
+                "distance_raw_total",
+                "calories_total",
+            ][..],
+        ),
+        (
+            "samples",
+            &[
+                "steps",
+                "duration_s",
+                "speed_raw",
+                "distance_raw",
+                "calories",
+                "status",
+            ][..],
+        ),
+        (
+            "rollups_1m",
+            &[
+                "steps_delta",
+                "distance_raw_delta",
+                "calories_delta",
+                "duration_s_delta",
+                "speed_raw_min",
+                "speed_raw_max",
+                "running_samples",
+                "total_samples",
+            ][..],
+        ),
+        ("speed_marks", &[][..]),
+    ] {
+        let Some(collection) = dump.get(table) else {
+            continue;
+        };
+        let rows = collection
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("invalid {table} list"))?;
+        for (index, row) in rows.iter().enumerate() {
+            ensure!(row.is_object(), "invalid {table} row {index}");
+            for &field in counters {
+                let value = &row[field];
+                ensure!(
+                    value.is_null() || value.as_u64().is_some_and(|n| n <= u32::MAX as u64),
+                    "invalid {table} {field} at row {index}"
+                );
+            }
+            if table == "sessions" {
+                ensure!(
+                    row["started_ts"].is_number(),
+                    "missing session start at row {index}"
+                );
+                if !row["id"].is_null() {
+                    let id = row["id"]
+                        .as_i64()
+                        .ok_or_else(|| anyhow::anyhow!("invalid session id"))?;
+                    ensure!(ids.insert(id), "duplicate session id");
+                }
+                ensure!(
+                    row["ended_ts"].is_null() || row["ended_ts"].is_number(),
+                    "invalid session end"
+                );
+                for key in ["recorder_id", "session_uid"] {
+                    ensure!(
+                        row[key].is_null() || row[key].as_str().is_some_and(|s| !s.is_empty()),
+                        "invalid session {key}"
+                    );
+                }
+                ensure!(
+                    row["revision"].is_null()
+                        || row["revision"]
+                            .as_i64()
+                            .is_some_and(|r| (0..i64::MAX - 1).contains(&r)),
+                    "invalid session revision"
+                );
+                ensure!(
+                    row["updated_at"].is_null() || row["updated_at"].is_number(),
+                    "invalid session update"
+                );
+                ensure!(
+                    identities.insert(import_uid(
+                        row,
+                        dump["origin"].as_str(),
+                        row["started_ts"].as_f64().unwrap()
+                    )),
+                    "duplicate or deleted session identity"
+                );
+                for key in [
+                    "local_date",
+                    "display_unit",
+                    "closed_reason",
+                    "source",
+                    "reporting_timezone",
+                    "treadmill_id",
+                    "continuation_uid",
+                    "counter_seed",
+                ] {
+                    ensure!(
+                        row[key].is_null() || row[key].is_string(),
+                        "invalid session {key}"
+                    );
+                }
+                continue;
+            }
+            if table == "rollups_1m" {
+                ensure!(row["bucket_ts"].is_i64(), "invalid bucket at row {index}");
+                ensure!(
+                    row["speed_raw_avg"].is_null() || row["speed_raw_avg"].is_number(),
+                    "invalid speed average"
+                );
+            } else {
+                ensure!(
+                    row["ts"].is_number(),
+                    "invalid {table} timestamp at row {index}"
+                );
+            }
+            if table == "speed_marks" {
+                ensure!(
+                    row["set_speed"].is_number(),
+                    "invalid speed mark at row {index}"
+                );
+            } else if !row["session_id"].is_null() {
+                ensure!(
+                    row["session_id"]
+                        .as_i64()
+                        .is_some_and(|id| ids.contains(&id)),
+                    "unknown session in {table} at row {index}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Db {
@@ -706,7 +958,7 @@ impl Db {
             if ended.is_none() {
                 anyhow::bail!("cannot delete an active recording");
             }
-            tx.execute("INSERT INTO session_tombstones VALUES(?,?,?,?) ON CONFLICT(session_uid) DO UPDATE SET revision=MAX(revision,excluded.revision)",params![uid,recorder,revision+1,now_ts()])?;
+            tx.execute("INSERT INTO session_tombstones VALUES(?,?,?,?) ON CONFLICT(session_uid) DO UPDATE SET revision=MAX(revision,excluded.revision)",params![uid,recorder,revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("revision overflow"))?,now_ts()])?;
             tx.execute("DELETE FROM samples WHERE session_id=?", params![id])?;
             tx.execute(
                 "DELETE FROM sample_rollups_1m WHERE session_id=?",
@@ -1152,16 +1404,41 @@ impl Db {
             .collect())
     }
 
-    /// Wipe every data table (sessions, samples, rollups, speed marks, rollup
-    /// state). Used by the "reset to empty" flow after a snapshot has been saved.
+    /// Keep a single database lock from reading the first table until commit.
+    /// No sample may land between saving a snapshot and deleting its contents.
+    pub(crate) fn snapshot_and_reset(&self, path: &Path) -> Result<(usize, usize)> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let dump = Self::export_locked(&tx, true, None)?;
+        validate_archive(&dump)?;
+        let count = |k: &str| dump[k].as_array().map_or(0, Vec::len);
+        anyhow::ensure!(
+            ["sessions", "samples", "rollups_1m", "speed_marks"].iter().any(|k| count(k) > 0),
+            "nothing to reset — the database is already empty (use restore to recover a prior snapshot)"
+        );
+        crate::config::atomic_write(path, &serde_json::to_vec(&dump)?)?;
+        Self::clear_tables(&tx)?;
+        tx.commit()?;
+        Ok((count("sessions"), count("samples")))
+    }
+
+    /// Wipe every data table in one transaction.
     pub fn wipe_all(&self) -> Result<()> {
-        let c = self.conn();
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        Self::clear_tables(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn clear_tables(c: &Connection) -> Result<()> {
         c.execute_batch(
             "DELETE FROM samples;
              DELETE FROM sample_rollups_1m;
              DELETE FROM speed_marks;
              DELETE FROM sessions;
-             DELETE FROM rollup_state;",
+             DELETE FROM rollup_state;
+             DELETE FROM session_tombstones;",
         )?;
         Ok(())
     }
@@ -1341,16 +1618,8 @@ impl Db {
         let roll_bucket = Self::bucket_expr("r.bucket_ts", resolution_s);
 
         let c = self.conn();
-        let raw_floor: f64 = c
-            .query_row(
-                "SELECT last_rolled_ts FROM rollup_state WHERE kind=?",
-                params![ROLLUP_KIND],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0.0);
-        let effective_start = start_ts.max(raw_floor);
-
+        // A rollup covers its own session and minute. A local watermark
+        // cannot tell us whether a peer has supplied that same minute.
         // merge helpers
         let mut merged: std::collections::BTreeMap<i64, (f64, f64)> =
             std::collections::BTreeMap::new();
@@ -1395,10 +1664,10 @@ impl Db {
                 let roll_sql = format!(
                     "SELECT {roll_bucket} AS bucket_ts, SUM(speed_raw_avg * running_samples) AS sum_v,
                             SUM(running_samples) AS n
-                     FROM sample_rollups_1m r JOIN sessions se ON se.id=r.session_id WHERE (se.received_at IS NOT NULL OR NOT is_local(se.recorder_id,se.source,'') OR r.bucket_ts < {raw_floor}) AND r.bucket_ts >= ? AND r.bucket_ts < ?
+                     FROM sample_rollups_1m r WHERE r.bucket_ts >= ? AND r.bucket_ts < ?
                        AND speed_raw_avg IS NOT NULL GROUP BY bucket_ts"
                 );
-                Self::accumulate_avg(&c, &raw_sql, effective_start, end_ts, &mut merged)?;
+                Self::accumulate_avg(&c, &raw_sql, start_ts, end_ts, &mut merged)?;
                 Self::accumulate_avg(&c, &roll_sql, start_ts, end_ts, &mut merged)?;
                 Ok(merged
                     .into_iter()
@@ -1431,9 +1700,9 @@ impl Db {
                 );
                 let roll_sql = format!(
                     "SELECT {roll_bucket} AS bucket_ts, SUM(running_samples) * {SAMPLE_INTERVAL_S} AS value
-                     FROM sample_rollups_1m r JOIN sessions se ON se.id=r.session_id WHERE (se.received_at IS NOT NULL OR NOT is_local(se.recorder_id,se.source,'') OR r.bucket_ts < {raw_floor}) AND r.bucket_ts >= ? AND r.bucket_ts < ? GROUP BY bucket_ts"
+                     FROM sample_rollups_1m r WHERE r.bucket_ts >= ? AND r.bucket_ts < ? GROUP BY bucket_ts"
                 );
-                Self::accumulate_sum(&c, &raw_sql, effective_start, end_ts, &mut merged)?;
+                Self::accumulate_sum(&c, &raw_sql, start_ts, end_ts, &mut merged)?;
                 Self::accumulate_sum(&c, &roll_sql, start_ts, end_ts, &mut merged)?;
                 Ok(merged
                     .into_iter()
@@ -1771,7 +2040,10 @@ impl Db {
     /// rollups is missing however much walking has happened since the rollup
     /// loop last ran, and reads low by exactly that much.
     pub fn export_since(&self, include_raw: bool, raw_since: Option<f64>) -> Result<Value> {
-        let c = self.conn();
+        Self::export_locked(&self.conn(), include_raw, raw_since)
+    }
+
+    fn export_locked(c: &Connection, include_raw: bool, raw_since: Option<f64>) -> Result<Value> {
         // Refresh all locally recorded dates, including closed legacy sessions.
         // Exporting before opening History must give the same totals as a local
         // day query; otherwise a restore/follower trusts stale banked columns.
@@ -1784,16 +2056,16 @@ impl Db {
             rows
         };
         for date in dates {
-            for (sid, totals) in day_session_totals(&c, &date)? {
-                write_banked_totals(&c, sid, totals)?;
+            for (sid, totals) in day_session_totals(c, &date)? {
+                write_banked_totals(c, sid, totals)?;
             }
         }
-        let sessions = rows_as_json(&c, "SELECT * FROM sessions ORDER BY id")?;
+        let sessions = rows_as_json(c, "SELECT * FROM sessions ORDER BY id")?;
         let rollups = rows_as_json(
-            &c,
+            c,
             "SELECT * FROM sample_rollups_1m ORDER BY bucket_ts, session_id",
         )?;
-        let speed_marks = rows_as_json(&c, "SELECT * FROM speed_marks ORDER BY id")?;
+        let speed_marks = rows_as_json(c, "SELECT * FROM speed_marks ORDER BY id")?;
         let mut out = json!({
             "format": "lifespan-sc110-dump",
             "version": 2,
@@ -1810,16 +2082,16 @@ impl Db {
             "sessions": sessions,
             "rollups_1m": rollups,
             "speed_marks": speed_marks,
-            "deleted_sessions":rows_as_json(&c,"SELECT * FROM session_tombstones ORDER BY session_uid")?,
+            "deleted_sessions":rows_as_json(c,"SELECT * FROM session_tombstones ORDER BY session_uid")?,
         });
         if include_raw {
             let samples = match raw_since {
                 Some(ts) => rows_as_json_p(
-                    &c,
+                    c,
                     "SELECT * FROM samples WHERE ts >= ? ORDER BY id",
                     params![ts],
                 )?,
-                None => rows_as_json(&c, "SELECT * FROM samples ORDER BY id")?,
+                None => rows_as_json(c, "SELECT * FROM samples ORDER BY id")?,
             };
             out["samples"] = json!(samples);
         }
@@ -1831,9 +2103,9 @@ impl Db {
         self.export_since(include_raw, None)
     }
 
-    /// Load a previous export back in. mode="merge" skips sessions whose
-    /// started_ts already exists (idempotent re-import); mode="replace" wipes
-    /// first. Ported from Python `import_dump`.
+    /// Validate before changing history. Merge and sync reconcile stable IDs
+    /// and revisions. Only sync limits raw sample age. Replace restores the
+    /// complete archive in a single transaction.
     pub fn import_dump(&self, dump: &Value, mode: &str) -> Result<Value> {
         if dump.get("format").and_then(|v| v.as_str()) != Some("lifespan-sc110-dump") {
             anyhow::bail!("not a lifespan-sc110 dump");
@@ -1845,6 +2117,7 @@ impl Db {
         if mode != "merge" && mode != "sync" && mode != "replace" {
             anyhow::bail!("mode must be 'merge', 'sync' or 'replace', got {mode}");
         }
+        validate_archive(dump)?;
         // Who produced this dump. A device is the sole authority on the sessions
         // IT recorded, so rows carrying that source may be UPDATED here rather
         // than skipped. Without this the merge is insert-only, and a follower
@@ -1914,14 +2187,34 @@ impl Db {
         let mut c = self.conn();
         let tx = c.transaction()?;
         if mode == "replace" {
-            tx.execute("DELETE FROM session_tombstones", [])?;
+            Self::clear_tables(&tx)?;
         }
         for tomb in dump["deleted_sessions"].as_array().into_iter().flatten() {
             let uid = tomb["session_uid"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("invalid deletion identity"))?;
-            if mode!="replace" && tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE session_uid=? AND ended_ts IS NULL AND received_at IS NULL AND is_local(recorder_id,source,?))",params![uid,this_device()],|r|r.get::<_,bool>(0))? {anyhow::bail!("cannot import deletion of an active local recording");}
-            tx.execute("INSERT INTO session_tombstones VALUES(?,?,?,?) ON CONFLICT(session_uid) DO UPDATE SET revision=MAX(revision,excluded.revision)",params![uid,tomb["recorder_id"].as_str(),tomb["revision"].as_i64().unwrap_or(1),tomb["deleted_at"].as_f64().unwrap_or_else(now_ts)])?;
+            let recorder = tomb["recorder_id"].as_str();
+            let revision = tomb["revision"].as_i64().unwrap();
+            let current: Option<(Option<String>,i64,bool)> = tx.query_row(
+                "SELECT recorder_id,revision,ended_ts IS NULL AND received_at IS NULL AND is_local(recorder_id,source,?)
+                 FROM sessions WHERE session_uid=?", params![this_device(),uid],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+            ).optional()?;
+            if let Some((owner, rev, active)) = current {
+                anyhow::ensure!(
+                    !active,
+                    "cannot import deletion of an active local recording"
+                );
+                anyhow::ensure!(owner.as_deref() == recorder, "deletion recorder conflict");
+                anyhow::ensure!(revision > rev, "stale deletion revision");
+            }
+            let changed = tx.execute(
+                "INSERT INTO session_tombstones VALUES(?,?,?,?)
+                 ON CONFLICT(session_uid) DO UPDATE SET revision=MAX(revision,excluded.revision)
+                 WHERE recorder_id IS excluded.recorder_id",
+                params![uid, recorder, revision, tomb["deleted_at"].as_f64()],
+            )?;
+            anyhow::ensure!(changed == 1, "conflicting deletion recorder");
         }
         tx.execute("DELETE FROM samples WHERE session_id IN(SELECT id FROM sessions WHERE session_uid IN(SELECT session_uid FROM session_tombstones))",[])?;
         tx.execute("DELETE FROM sample_rollups_1m WHERE session_id IN(SELECT id FROM sessions WHERE session_uid IN(SELECT session_uid FROM session_tombstones))",[])?;
@@ -1930,14 +2223,6 @@ impl Db {
             [],
         )?;
         counts.insert("deleted_sessions".into(), json!(deleted_count));
-        if mode == "replace" {
-            tx.execute("DELETE FROM sample_rollups_1m", [])?;
-            tx.execute("DELETE FROM samples", [])?;
-            tx.execute("DELETE FROM sessions", [])?;
-            tx.execute("DELETE FROM speed_marks", [])?;
-            tx.execute("DELETE FROM rollup_state", [])?;
-        }
-
         let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
         // Local ids of the sessions this dump is authoritative for, so the
         // rollup pass below can tell whose buckets it may replace without
@@ -1949,15 +2234,7 @@ impl Db {
                 None => continue,
             };
             let old_id = i64_of(s, "id");
-            let uid = str_of(s, "session_uid").unwrap_or_else(|| {
-                legacy_uid(
-                    str_of(s, "source")
-                        .or_else(|| origin.clone())
-                        .as_deref()
-                        .unwrap_or(&this_device()),
-                    started_ts,
-                )
-            });
+            let uid = import_uid(s, origin.as_deref(), started_ts);
             if tx.query_row(
                 "SELECT COUNT(*) FROM session_tombstones WHERE session_uid=?",
                 params![uid],
@@ -1976,26 +2253,32 @@ impl Db {
                     )
                     .optional()?;
                 if let Some(eid) = existing {
-                    if let Some(oid) = old_id {
-                        id_map.insert(oid, eid);
-                    }
                     // The producer owns this session: take its numbers. They
                     // change all through a walk (steps_end climbs, ended_ts
                     // lands at the end), and a frozen first copy is how a
                     // follower ends up showing a session that never finishes.
-                    let (stored_recorder, revision): (Option<String>, i64) = tx.query_row(
-                        "SELECT recorder_id,revision FROM sessions WHERE id=?",
-                        params![eid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    let (stored_recorder, revision, local): (Option<String>, i64, bool) = tx.query_row(
+                        "SELECT recorder_id,revision,received_at IS NULL AND is_local(recorder_id,source,?) FROM sessions WHERE id=?",
+                        params![this_device(),eid],
+                        |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
                     )?;
-                    let incoming_recorder = str_of(s, "recorder_id");
-                    let owned = if let Some(ref id) = incoming_recorder {
-                        if stored_recorder.as_ref().is_some_and(|old| old != id) {
-                            anyhow::bail!("session recorder identity conflict");
+                    let incoming = str_of(s, "recorder_id");
+                    let next = i64_of(s, "revision").unwrap_or(0);
+                    if incoming.is_some() && stored_recorder != incoming {
+                        anyhow::bail!("session recorder identity conflict");
+                    }
+                    // Never attach raw rows from a replay to the original recorder.
+                    // A matching peer revision may still bring completed minutes.
+                    if local || stored_recorder.is_some() && (incoming.is_none() || next < revision)
+                    {
+                        if local && incoming.is_some() && next > revision {
+                            anyhow::bail!("conflicting local recorder revision");
                         }
-                        i64_of(s, "revision").unwrap_or(0) > revision
-                    } else if stored_recorder.is_some() {
-                        false
+                        bump(&mut counts, "skipped_sessions");
+                        continue;
+                    }
+                    let owned = if incoming.is_some() {
+                        next > revision
                     } else {
                         match (&origin, str_of(s, "source")) {
                             (_, Some(src)) if mode == "sync" => src != this_device(),
@@ -2003,26 +2286,11 @@ impl Db {
                             _ => false,
                         }
                     };
-                    if incoming_recorder.is_some()
-                        && i64_of(s, "revision").unwrap_or(0) == revision
-                        && !recorded_here(
-                            incoming_recorder.as_deref(),
-                            str_of(s, "source").as_deref(),
-                            &this_device(),
-                        )
-                    {
-                        owned_sids.insert(eid);
+                    if let Some(oid) = old_id {
+                        id_map.insert(oid, eid);
                     }
-                    if owned
-                        && mode == "sync"
-                        && stored_recorder.as_deref() == Some(this_recorder().as_str())
-                        && tx.query_row(
-                            "SELECT ended_ts IS NULL AND received_at IS NULL FROM sessions WHERE id=?",
-                            params![eid],
-                            |r| r.get::<_, bool>(0),
-                        )?
-                    {
-                        anyhow::bail!("conflicting active recorder revision");
+                    if incoming.is_some() && next == revision {
+                        owned_sids.insert(eid);
                     }
                     if owned {
                         tx.execute(
@@ -2034,7 +2302,7 @@ impl Db {
                                 distance_raw_total=?, calories_total=? WHERE id=?",
                             params![
                                 f64_of(s, "ended_ts"),
-                                str_of(s, "local_date").unwrap_or_default(),
+                                str_of(s, "local_date").unwrap_or_else(|| local_date(started_ts)),
                                 str_of(s, "display_unit").unwrap_or_else(|| "km/h".into()),
                                 i64_of(s, "start_steps"),
                                 i64_of(s, "start_duration_s"),
@@ -2111,7 +2379,6 @@ impl Db {
                 Some(t) => t,
                 None => continue,
             };
-            // Never re-insert raw older than the retention window (both modes).
             if ts < raw_cutoff {
                 bump(&mut counts, "skipped_old_samples");
                 continue;
@@ -2253,6 +2520,20 @@ impl Db {
             bump(&mut counts, "speed_marks");
         }
 
+        let mut legacy_streams = std::collections::HashSet::new();
+        for row in sessions {
+            if row["recorder_id"].is_null()
+                && row["steps_total"].is_null()
+                && row["steps_end"].is_null()
+            {
+                let day = str_of(row, "local_date")
+                    .unwrap_or_else(|| local_date(row["started_ts"].as_f64().unwrap()));
+                legacy_streams.insert((day, row["source"].as_str(), row["treadmill_id"].as_str()));
+            }
+        }
+        for (day, source, treadmill) in legacy_streams {
+            fill_legacy_totals(&tx, &day, source, treadmill)?;
+        }
         tx.commit()?;
         if mode == "sync" {
             if let Some(tz) = dump["reporting_timezone"].as_str() {
@@ -2269,10 +2550,7 @@ impl Db {
 
     /// Cumulative walking on `date` (local) up to `until_sod` seconds after that
     /// day's local midnight — powers "steps vs the same point on a previous day".
-    /// Reads the durable 1-minute rollups (correct even after raw is pruned) and,
-    /// for a still-partly-unrolled `date` (i.e. today), unions the raw tail via
-    /// the `raw_floor` boundary so it doesn't double-count. Uses the same local
-    /// date / local-midnight convention as the rest of the engine.
+    /// Use the same session-minute accounting and reporting calendar as charts.
     pub fn timeofday_totals(&self, date: &str, until_sod: i64) -> Result<Value> {
         let c = self.conn();
         let midnight = match local_midnight(date) {
@@ -2461,7 +2739,7 @@ fn rows_as_json(c: &Connection, sql: &str) -> Result<Vec<Value>> {
 /// Same, with bound parameters — used by the time-bounded raw export.
 fn rows_as_json_p<P: rusqlite::Params>(c: &Connection, sql: &str, p: P) -> Result<Vec<Value>> {
     let mut stmt = c.prepare(sql)?;
-    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut out = Vec::new();
     let mut rows = stmt.query(p)?;
     while let Some(row) = rows.next()? {
@@ -2483,10 +2761,191 @@ fn rows_as_json_p<P: rusqlite::Params>(c: &Connection, sql: &str, p: P) -> Resul
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_dates_require_calendar_dates_and_round_trip_across_dst() {
+        for invalid in ["2026-02-29", "2026-13-01", "2026-01-02T00:00:00", ""] {
+            assert!(parse_local_date(invalid).is_none());
+        }
+        for date in ["2024-02-29", "2026-03-29", "2026-10-25", "2026-11-01"] {
+            // Use the reporting calendar's explicit gap and fold policy.
+            let d = parse_local_date(date).unwrap();
+            let tz = crate::calendar::zone();
+            let result = local_midnight(date);
+            if tz
+                .to_ambiguous_timestamp(d.at(0, 0, 0, 0))
+                .unambiguous()
+                .is_err()
+            {
+                assert_eq!(result, crate::calendar::cutoff(date, 0));
+            } else {
+                let ts = result.unwrap();
+                assert_eq!(local_date(ts), date);
+                assert_eq!(local_hour(ts), 0);
+                assert_eq!(iso_local(ts), format!("{date} 00:00:00"));
+            }
+        }
+    }
+
     use super::*;
 
     fn mem() -> Db {
         Db::open(":memory:").unwrap()
+    }
+
+    #[test]
+    fn imported_minute_survives_repeat_import_and_follower_rollups() {
+        set_test_device("follower");
+        let db = Db::open(":memory:").unwrap();
+        let day = local_date(now_ts() - 86400.);
+        let t = local_midnight(&day).unwrap() + 3600.;
+        let peer = json!({
+            "format": "lifespan-sc110-dump", "version": 2, "origin": "walker",
+            "sessions": [{"id": 1, "source": "walker", "started_ts": t,
+                "ended_ts": t + 59., "local_date": day, "steps_total": 290}],
+            "samples": [
+                {"session_id": 1, "ts": t + 1., "steps": 0, "status": 3},
+                {"session_id": 1, "ts": t + 50., "steps": 290, "status": 3}
+            ],
+            "rollups_1m": [{"session_id": 1, "bucket_ts": t as i64,
+                "steps_delta": 290, "running_samples": 60, "total_samples": 60}]
+        });
+        db.import_dump(&peer, "merge").unwrap();
+        for cycle in 0..=2 {
+            if cycle > 0 {
+                db.rollup_samples_at(t + cycle as f64 * 120.).unwrap();
+            }
+            let chart = db.timeseries("steps", 60, t, t + 60.).unwrap();
+            let steps: f64 = chart.iter().map(|b| b["value"].as_f64().unwrap()).sum();
+            let by_time = db.timeofday_totals(&day, 7200).unwrap();
+            let dump = db.export_all(false).unwrap();
+            assert_eq!(dump["rollups_1m"].as_array().unwrap().len(), 1);
+            assert_eq!(dump["rollups_1m"][0]["steps_delta"], 290, "cycle {cycle}");
+            assert_eq!(steps, 290., "chart at cycle {cycle}");
+            assert_eq!(by_time["steps"], 290, "time of day at cycle {cycle}");
+            let hours = db.hourly_steps(&day).unwrap();
+            assert_eq!(
+                hours
+                    .iter()
+                    .map(|h| h["steps"].as_i64().unwrap())
+                    .sum::<i64>(),
+                290
+            );
+            let duration = db.timeseries("duration_running_s", 60, t, t + 60.).unwrap();
+            assert_eq!(duration[0]["value"], 60.0);
+            if cycle == 1 {
+                db.import_dump(&peer, "merge").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_peer_without_rollups_still_has_a_raw_chart() {
+        set_test_device("follower");
+        let db = mem();
+        let day = local_date(now_ts() - 86400.);
+        let t = local_midnight(&day).unwrap() + 3600.;
+        let peer = json!({
+            "format": "lifespan-sc110-dump", "version": 1,
+            "sessions": [{"id": 1, "source": "walker", "started_ts": t, "local_date": day}],
+            "samples": [
+                {"session_id": 1, "ts": t + 1., "steps": 0},
+                {"session_id": 1, "ts": t + 50., "steps": 25}
+            ]
+        });
+        db.import_dump(&peer, "merge").unwrap();
+        assert_eq!(
+            db.timeseries("steps", 60, t, t + 60.).unwrap()[0]["value"],
+            25.
+        );
+        assert_eq!(db.timeofday_totals(&day, 7200).unwrap()["steps"], 25);
+    }
+
+    #[test]
+    fn peers_starting_at_the_same_instant_keep_separate_sessions() {
+        let db = mem();
+        for (recorder, steps) in [("A", 111), ("B", 222), ("B", 333)] {
+            let input = json!({"format": "lifespan-sc110-dump", "version": 2, "origin": recorder,
+                "sessions": [{"id": 1, "source": recorder, "started_ts": 1000., "ended_ts": 1100.,
+                    "local_date": "1970-01-01", "steps_total": steps}]});
+            db.import_dump(&input, "merge").unwrap();
+        }
+        let dump = db.export_all(false).unwrap();
+        assert_eq!(dump["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(dump["sessions"][0]["steps_total"], 111);
+        assert_eq!(dump["sessions"][1]["steps_total"], 333);
+    }
+
+    #[test]
+    fn reset_keeps_live_rows_on_error_and_preserves_a_good_snapshot() {
+        let db = mem();
+        let path = std::env::temp_dir().join(format!("trot-reset-{}", uuid::Uuid::new_v4()));
+        db.insert_speed_mark(2., "km/h").unwrap();
+        assert!(db
+            .snapshot_and_reset(&path.join("missing/snapshot.json"))
+            .is_err());
+        assert_eq!(
+            db.export_all(true).unwrap()["speed_marks"][0]["set_speed"],
+            2.
+        );
+        assert_eq!(db.snapshot_and_reset(&path).unwrap(), (0, 0));
+        assert!(db.snapshot_and_reset(&path).is_err());
+        let snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(snapshot["speed_marks"][0]["set_speed"], 2.);
+        assert_eq!(db.export_all(true).unwrap()["speed_marks"], json!([]));
+        db.import_dump(&snapshot, "replace").unwrap();
+        assert_eq!(
+            db.export_all(true).unwrap()["speed_marks"][0]["set_speed"],
+            2.
+        );
+    }
+
+    #[test]
+    fn malformed_replacement_preserves_every_table() {
+        let db = Db::open(":memory:").unwrap();
+        let t = (now_ts() / 60.).floor() * 60. - 600.;
+        let sid = db.open_session(t, "km/h", None, None, None).unwrap();
+        db.insert_sample(Some(sid), t + 5., Some(83), None, None, None, None, Some(3))
+            .unwrap();
+        db.insert_speed_mark(2., "km/h").unwrap();
+        db.rollup_samples_at(t + 120.).unwrap();
+        let before = db.export_all(true).unwrap();
+        for malformed in [
+            json!({"format": "lifespan-sc110-dump", "version": 2}),
+            json!({"sessions": null}),
+            json!({"sessions": [{}]}),
+            json!({"sessions": [{"id":1, "started_ts":1}, {"id":1,"started_ts":2}]}),
+            json!({"samples": "corrupt"}),
+            json!({"samples": [{"session_id": 404, "ts": t}]}),
+            json!({"samples": [{"session_id": sid, "ts": t, "steps": "broken"}]}),
+            json!({"rollups_1m": [{}]}),
+            json!({"speed_marks": [{"ts":t}]}),
+        ] {
+            let mut input = before.clone();
+            if malformed.get("format").is_some() {
+                input = malformed;
+            } else {
+                input
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(malformed.as_object().unwrap().clone());
+            }
+            assert!(db.import_dump(&input, "replace").is_err(), "{input}");
+            let after = db.export_all(true).unwrap();
+            for table in ["sessions", "samples", "rollups_1m", "speed_marks"] {
+                assert_eq!(before[table], after[table], "{table}");
+            }
+        }
+        let t = t - 30. * 86400.;
+        let legacy = json!({"format":"lifespan-sc110-dump", "version":1,
+            "sessions":[{"id":42, "started_ts":t}], "samples":[{"session_id":42, "ts":t, "steps":8}]});
+        db.import_dump(&legacy, "replace").unwrap();
+        let restored = db.export_all(true).unwrap();
+        assert_eq!(restored["samples"][0]["steps"], 8);
+        assert_eq!(
+            restored["samples"][0]["session_id"],
+            restored["sessions"][0]["id"]
+        );
     }
 
     /// The invariant the whole "following" feature rests on: two devices that
@@ -4040,42 +4499,6 @@ mod sync_safety_tests {
     }
 
     #[test]
-    fn imported_minute_survives_repeat_import_and_follower_rollups() {
-        set_test_device("follower");
-        let db = Db::open(":memory:").unwrap();
-        let day = local_date(now_ts() - 86400.);
-        let t = local_midnight(&day).unwrap() + 3600.;
-        let peer = json!({
-            "format": "lifespan-sc110-dump", "version": 2, "origin": "walker",
-            "sessions": [{"id": 1, "source": "walker", "started_ts": t,
-                "ended_ts": t + 59., "local_date": day, "steps_total": 290}],
-            "samples": [
-                {"session_id": 1, "ts": t + 1., "steps": 0, "status": 3},
-                {"session_id": 1, "ts": t + 50., "steps": 290, "status": 3}
-            ],
-            "rollups_1m": [{"session_id": 1, "bucket_ts": t as i64,
-                "steps_delta": 290, "running_samples": 60, "total_samples": 60}]
-        });
-        db.import_dump(&peer, "merge").unwrap();
-        for cycle in 0..=2 {
-            if cycle > 0 {
-                db.rollup_samples_at(t + cycle as f64 * 120.).unwrap();
-            }
-            let chart = db.timeseries("steps", 60, t, t + 60.).unwrap();
-            let steps: f64 = chart.iter().map(|b| b["value"].as_f64().unwrap()).sum();
-            let by_time = db.timeofday_totals(&day, 7200).unwrap();
-            let dump = db.export_all(false).unwrap();
-            assert_eq!(dump["rollups_1m"].as_array().unwrap().len(), 1);
-            assert_eq!(dump["rollups_1m"][0]["steps_delta"], 290, "cycle {cycle}");
-            assert_eq!(steps, 290., "chart at cycle {cycle}");
-            assert_eq!(by_time["steps"], 290, "time of day at cycle {cycle}");
-            if cycle == 1 {
-                db.import_dump(&peer, "merge").unwrap();
-            }
-        }
-    }
-
-    #[test]
     fn foreign_raw_cannot_change_local_verdict_or_rollups() {
         set_test_device("recorder");
         let db = Db::open(":memory:").unwrap();
@@ -4275,6 +4698,63 @@ mod architecture_tests {
             .open_session(now_ts(), "km/h", Some(0), Some(0), None)
             .is_err());
         assert_eq!(db.list_sessions(100).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn conflicting_deletions_and_invalid_replacements_preserve_history() {
+        let db = Db::open(":memory:").unwrap();
+        let ts = now_ts() - 200.;
+        let id = db.open_session(ts, "km/h", None, None, None).unwrap();
+        sample(&db, id, ts + 1., 10);
+        db.close_session(id, ts + 2., Some(10), None, None, None, None, "done")
+            .unwrap();
+        let saved = db.export_all(true).unwrap();
+        let session = &saved["sessions"][0];
+        let uid = &session["session_uid"];
+        let revision = session["revision"].as_i64().unwrap();
+        for (recorder, rev) in [
+            (json!("different recorder"), revision + 1),
+            (Value::Null, revision + 1),
+            (session["recorder_id"].clone(), revision - 1),
+        ] {
+            let input = json!({"format":"lifespan-sc110-dump","version":2,"sessions":[],
+                "deleted_sessions":[{"session_uid":uid,"recorder_id":recorder,"revision":rev,"deleted_at":ts+3.}]});
+            assert!(db.import_dump(&input, "sync").is_err());
+            assert_eq!(db.export_all(true).unwrap()["sessions"], saved["sessions"]);
+        }
+        let mut duplicate = saved.clone();
+        let mut copy = session.clone();
+        copy["id"] = json!(id + 1);
+        duplicate["sessions"].as_array_mut().unwrap().push(copy);
+        let mut broken = saved.clone();
+        broken["deleted_sessions"] = json!("bad");
+        let mut contradictory = saved.clone();
+        contradictory["deleted_sessions"] = json!([{"session_uid":uid,"recorder_id":session["recorder_id"],"revision":revision+1,"deleted_at":ts+4.}]);
+        for bad in [duplicate, broken, contradictory] {
+            assert!(db.import_dump(&bad, "replace").is_err());
+            let actual = db.export_all(true).unwrap();
+            assert_eq!(actual["sessions"], saved["sessions"]);
+            assert_eq!(actual["samples"], saved["samples"]);
+        }
+    }
+
+    #[test]
+    fn stale_echo_cannot_add_raw_samples_to_a_local_recording() {
+        let db = Db::open(":memory:").unwrap();
+        let ts = now_ts() - 100.;
+        let id = db.open_session(ts, "km/h", None, None, None).unwrap();
+        sample(&db, id, ts + 1., 10);
+        let mut echo = db.export_all(true).unwrap();
+        echo["samples"][0]["ts"] = json!(ts + 2.);
+        echo["samples"][0]["steps"] = json!(500);
+        db.import_dump(&echo, "sync").unwrap();
+        assert_eq!(
+            db.export_all(true).unwrap()["samples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -104,7 +104,7 @@ profile instead. Pre-generated scripts for every shell also ship in each release
 archive under `completions/`.
 
 ### Build from source
-Needs a [Rust toolchain](https://rustup.rs) — **1.85 or newer** — and on Linux
+Needs a [Rust toolchain](https://rustup.rs) — **1.89 or newer** — and on Linux
 also `libdbus-1-dev` and `pkg-config`.
 
 ```sh
@@ -119,10 +119,11 @@ directory; that's how the CLI and any UI find it.
 
 | Route | Method | What it gives you |
 |---|---|---|
-| `/api/health` | GET | Is the daemon up, is a treadmill connected, and which engine version |
+| `/api/health` | GET | Daemon availability and version, plus connection status with a token |
 | `/api/state` | GET | Full snapshot: connection, live telemetry, today's totals, which protocol driver claimed the treadmill and whether it has reported steps |
 | `/api/today` | GET | Today's totals plus a 24-hour step breakdown |
 | `/api/sessions`, `/api/sessions/:id` | GET | Recorded sessions |
+| `/api/sessions/by-uid/:uid` | DELETE | Delete a finished session and record its deletion for sync |
 | `/api/analytics` | GET | Bucketed timeseries (`metric`, `resolution`, `range_days`) |
 | `/api/timeofday` | GET | Cumulative steps up to a point in a given day |
 | `/api/steps/by-device` | GET | Daily steps split by the device that recorded them |
@@ -132,13 +133,17 @@ directory; that's how the CLI and any UI find it.
 | `/api/pair`, `/api/unpair` | POST | Pair / forget the active treadmill |
 | `/api/connect`, `/api/disconnect` | POST | Reversibly drop or resume the BLE link |
 | `/api/devices/active`, `/api/devices/forget` | POST | Switch / forget a device |
-| `/api/settings` | GET/POST | Unit, locale, device label, first-run flag |
-| `/api/import`, `/api/data/reset`, `/api/data/restore` | POST | Backup & restore |
+| `/api/settings` | GET/POST | Read recorder ID, manage unit, locale, device label, first-run flag and reporting time zone |
+| `/api/import`, `/api/data/reset`, `/api/data/restore` | POST | Archive merge or replacement, incremental sync and snapshot recovery |
 | `/api/rollup/status`, `/api/rollup/run` | GET/POST | Retention internals |
 | `/api/mark/speed` | POST | Record the speed you set on the console |
 | `/ws` | WS | Live telemetry, session and status events |
 
-**Writes need the token.** Send it as `x-sc110-token`, read from `runtime.json`.
+**Client migration for the next release.** Read the token from `runtime.json`
+on each launch. Send it as `x-sc110-token` on all HTTP requests except the
+public `GET /api/health` discovery probe. For `/ws`, send the token alone in
+the first text frame within five seconds of connecting. The server sends the
+initial snapshot only after authentication. Keep the token out of URLs and logs.
 
 ## Security & privacy
 Trot is local-first: your data lives in a SQLite file on your machine, there is no
@@ -147,18 +152,16 @@ And Trot only *observes* your treadmill — it cannot start, stop, or change the
 speed of the belt; there is deliberately no code that controls the machine.
 
 What's enforced:
-- The data directory is created `0700` and `runtime.json` (which carries the API
+- On Unix the data directory is set to `0700` and `runtime.json` (which carries the API
   token) `0600`, so **other users on the machine can't read your data or drive the
   API**.
-- Every state-changing call requires the per-launch token.
+- Private reads, scans, writes and live data require the per-launch token.
 - Requests must carry a loopback `Host` (defeats DNS rebinding), and any browser
   `Origin` must be on a small allow-list — this covers the `/ws` upgrade, which
   CORS does not.
 
-What's deliberately *not* enforced: **read-only endpoints don't require the
-token.** A process running as you, that discovers the port, can read your activity
-data — but such a process could equally well just open the SQLite file, so the
-token would be theatre. Trot assumes your user account is your trust boundary.
+A process running under your own account can access the handshake and
+SQLite files. Treat applications running under that account as trusted.
 
 ## Supported treadmills
 Trot reads treadmills over **Bluetooth Low Energy** — under-desk walking pads and
@@ -192,7 +195,10 @@ full-size treadmills alike. Three ways in:
   time and calories natively, so it gets a **native adapter**, ported from
   open-source reverse engineering (see
   [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)) and tested against a
-  published frame capture — not yet against real hardware, so reports welcome.
+  published frame capture. PR #6 reports real-hardware SupeRun BA09-B testing;
+  the tail-step fallback is restricted to its captured header, firmware
+  37 and byte-24 signature. The narrowed build still needs hardware validation;
+  the signature is not a proven unique model identifier. Other models are unverified.
 - **Standard FTMS\*** — any treadmill that broadcasts the standard Bluetooth
   **Fitness Machine Service** (FTMS, `0x1826`). Models *documented* to broadcast
   FTMS include Horizon\* AT-series, Technogym MyRun\*, BowFlex\* T9, 3G Cardio\*,
@@ -200,9 +206,11 @@ full-size treadmills alike. Three ways in:
   verify yours. `trot scan` also recognises the verified FTMS walking pads by
   their advertised names — Urevo\*, Merach\*, Sunny Health & Fitness\*,
   CitySports\*, WellFit\*, Mobvoi\*, Sportstech\* (sWalk), YPOO\*, TheRun\*,
-  Sperax\* (RM-01) and newer KingSmith models among them. On KingSmith FTMS
-  pads Trot also reads the vendor's step-count extension, so steps accrue
-  there too. (Tested on real hardware: LifeSpan by us, the Urevo URTM030 by a contributor.)
+  Sperax\* (RM-01) and newer KingSmith models among them. Trot also reads
+  the step-count extension on KingSmith FTMS pads and the Merach UltraWalk
+  W60 Plus that advertises an `MR-W60.2-` name. The W60 Plus counter was
+  verified against the treadmill display. LifeSpan was tested on real
+  hardware by the project, and the Urevo URTM030 by a contributor.
 
 FTMS is per-model: if your treadmill has an "FTMS" or "broadcast to Zwift/Kinomap"
 mode, `trot scan` will find it. The **FitShow\*** OEM family (the `FS-…` BLE

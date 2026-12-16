@@ -7,7 +7,7 @@ use crate::ble;
 use crate::db::{RETENTION_DAYS, ROLLUP_INTERVAL_S};
 use crate::telemetry::{speed_kmh, speed_mph};
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::{
     extract::{
@@ -24,10 +24,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-/// CORS for the Nowhere UI, which loads from Tauri's own asset origin (a
-/// different origin than this loopback daemon). We allow ONLY the Tauri webview
-/// origins — never a website origin — so a page in a normal browser still can't
-/// read responses; writes additionally require the token (see `guard`).
+/// Permit preflights from the native UI and local development servers.
+/// Every private read and write still needs the launch token.
 fn cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _req| {
@@ -40,11 +38,8 @@ fn cors() -> CorsLayer {
         ])
 }
 
-/// Which browser origins may read the loopback API. Production Nowhere loads the
-/// UI from Tauri's own origin; `tauri dev` serves it from a vite dev server on a
-/// dynamic localhost port. Allow both. Safe because a remote site's Origin is its
-/// own domain (never localhost), and state-changing calls still require the
-/// per-launch token plus a loopback Host header (see `guard`).
+/// Allowed browser origins for HTTP and WebSocket requests. Localhost is
+/// shared by unrelated apps, so an allowed origin never authenticates a caller.
 fn is_allowed_origin(origin: &HeaderValue) -> bool {
     let o = match origin.to_str() {
         Ok(s) => s,
@@ -121,12 +116,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/import", post(api_import))
         .route("/ws", get(ws_handler))
-        // Security guard (runs first): rejects non-loopback Host headers
-        // (defeats DNS-rebinding), rejects disallowed browser Origins (covers the
-        // /ws upgrade, which CORS does not), and requires the per-launch token on
-        // state-changing /api calls (stops other local processes / cross-site
-        // writes that could pair BLE devices or wipe the database).
-        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        // Check the loopback host and browser origin before all handlers.
+        // WebSocket clients authenticate inside the upgraded connection.
+        .route_layer(middleware::from_fn_with_state(state.clone(), guard))
         // Body cap bounds memory from a hostile import while still allowing real
         // (multi-MB) backups.
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -169,27 +161,12 @@ async fn guard(State(s): State<Arc<AppState>>, req: Request, next: Next) -> Resp
         }
     }
 
-    // 2. Require the session token on mutating API requests. Reads stay open so
-    //    same-origin GETs work without ceremony; CORS + the Origin guard above
-    //    already prevent cross-site reading of responses. Note this means any
-    //    process running as YOU can read your activity data if it discovers the
-    //    port — which is no worse than it reading the SQLite file directly. Other
-    //    users are kept out by the 0700 data dir / 0600 handshake. See README.
-    let is_write = matches!(
-        *req.method(),
-        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
-    );
-    if (is_write && req.uri().path().starts_with("/api/"))
-        || req.uri().path().starts_with("/api/diagnose")
-    {
-        let tok = req
-            .headers()
-            .get("x-sc110-token")
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("");
-        if tok.is_empty() || tok != s.token {
-            return (StatusCode::FORBIDDEN, "missing or invalid session token").into_response();
-        }
+    // Private by default, including HEAD, diagnostics, exports and future reads.
+    // The CLI and desktop shell use health to discover a running daemon.
+    let path = req.uri().path();
+    let health = path == "/api/health" && matches!(*req.method(), Method::GET | Method::HEAD);
+    if path.starts_with("/api/") && !health && !authenticated(req.headers(), &s) {
+        return (StatusCode::FORBIDDEN, "missing or invalid session token").into_response();
     }
 
     let mut resp = next.run(req).await;
@@ -212,17 +189,22 @@ async fn api_today(State(s): State<Arc<AppState>>) -> Json<Value> {
     Json(s.today_response())
 }
 
-async fn api_health(State(s): State<Arc<AppState>>) -> Json<Value> {
+fn authenticated(headers: &HeaderMap, s: &AppState) -> bool {
+    !s.token.is_empty()
+        && headers.get("x-sc110-token").and_then(|h| h.to_str().ok()) == Some(s.token.as_str())
+}
+
+async fn api_health(State(s): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
     // `version` is the engine's own version, which is not the same thing as the
     // app's — desktop ships the engine as a separate sidecar binary that can be
     // older than the app bundling it. Exposing it on the cheapest endpoint (not
     // only in the /api/diag dump) lets a client show both without asking a user
     // to run a diagnostic.
-    Json(json!({
-        "ok": true,
-        "connected": s.is_connected(),
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+    let mut health = json!({"ok": true, "version": env!("CARGO_PKG_VERSION")});
+    if authenticated(&headers, &s) {
+        health["connected"] = json!(s.is_connected());
+    }
+    Json(health)
 }
 
 /// Gracefully disconnect the treadmill and stop the BLE worker, then respond.
@@ -303,14 +285,10 @@ async fn api_analytics(
     }
     let end_ts = crate::db::now_ts();
     let start_ts = if res_s >= 86400 {
-        let today = chrono::NaiveDate::parse_from_str(
-            &crate::calendar::date(crate::db::now_ts()),
-            "%Y-%m-%d",
-        )
-        .expect("valid reporting date");
-        let first = (today - chrono::Duration::days(p.range_days.ceil() as i64 - 1))
-            .format("%Y-%m-%d")
-            .to_string();
+        let today = jiff::Timestamp::now()
+            .to_zoned_datetime(crate::calendar::zone())
+            .date();
+        let first = (today - jiff::Span::new().days(p.range_days.ceil() as i64 - 1)).to_string();
         crate::calendar::cutoff(&first, 0).unwrap_or(end_ts - p.range_days * 86400.0)
     } else {
         end_ts - p.range_days * 86400.0
@@ -357,7 +335,7 @@ struct TimeOfDayParams {
 
 /// Cumulative walking on a LOCAL `date` up to `until_sod` seconds since that
 /// day's local midnight — for "steps vs the same point on a previous day".
-/// Read-only (no token), served from the durable 1-minute rollups (correct even
+/// Served from the durable 1-minute rollups (correct even
 /// after raw is pruned). `{steps, distance_raw}`; a data-less date is 0, not 404.
 async fn api_timeofday(
     State(s): State<Arc<AppState>>,
@@ -368,7 +346,7 @@ async fn api_timeofday(
         None => return (StatusCode::BAD_REQUEST, "date is required").into_response(),
     };
     // Validate the local-date shape (same "YYYY-MM-DD" convention as sessions).
-    if chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").is_err() {
+    if crate::db::parse_local_date(&date).is_none() {
         return (StatusCode::BAD_REQUEST, "date must be YYYY-MM-DD").into_response();
     }
     let until_sod = match p.until_sod {
@@ -394,14 +372,10 @@ async fn api_steps_by_device(
     Query(p): Query<StepsByDeviceParams>,
 ) -> Response {
     let days = p.days.unwrap_or(30).clamp(1, 400);
-    let since = (chrono::NaiveDate::parse_from_str(
-        &crate::calendar::date(crate::db::now_ts()),
-        "%Y-%m-%d",
-    )
-    .expect("valid reporting date")
-        - chrono::Duration::days(days - 1))
-    .format("%Y-%m-%d")
-    .to_string();
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(crate::calendar::zone())
+        .date();
+    let since = (today - jiff::Span::new().days(days - 1)).to_string();
     match s.db.steps_by_device(&since) {
         Ok(rows) => {
             // These totals come from the per-minute rollups, so the current
@@ -460,6 +434,9 @@ fn default_scan_secs() -> f64 {
 }
 
 async fn api_scan(Query(p): Query<ScanParams>) -> Response {
+    if !p.seconds.is_finite() {
+        return (StatusCode::BAD_REQUEST, "invalid scan duration").into_response();
+    }
     match ble::scan(p.seconds, p.all_devices).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -633,13 +610,15 @@ struct ExportParams {
 
 async fn api_export(State(s): State<Arc<AppState>>, Query(p): Query<ExportParams>) -> Response {
     let include_raw = p.include.eq_ignore_ascii_case("raw");
-    let dump =
-        s.db.export_since(include_raw, p.since)
-            .unwrap_or_else(|_| json!({}));
-    let body = serde_json::to_string(&dump).unwrap_or_default();
+    let Ok(dump) = s.db.export_since(include_raw, p.since) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "history export failed").into_response();
+    };
+    let Ok(body) = serde_json::to_string(&dump) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "history encoding failed").into_response();
+    };
     let filename = format!(
         "lifespan-sc110-{}.json",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
+        jiff::ZonedDateTime::now().strftime("%Y%m%d-%H%M%S")
     );
     (
         StatusCode::OK,
@@ -659,38 +638,10 @@ async fn api_export(State(s): State<Arc<AppState>>, Query(p): Query<ExportParams
 /// first-run/empty state and reload their data afterwards. The snapshot persists
 /// across restarts and reinstalls (same data dir).
 async fn api_data_reset(State(s): State<Arc<AppState>>) -> Json<Value> {
-    // Full snapshot includes raw so a reset→restore round-trip loses nothing.
-    let dump = match s.db.export_all(true) {
-        Ok(d) => d,
-        Err(e) => return Json(json!({"ok": false, "error": format!("export failed: {e}")})),
+    let (sessions, samples) = match s.db.snapshot_and_reset(&crate::config::snapshot_path()) {
+        Ok(counts) => counts,
+        Err(e) => return Json(json!({"ok": false, "error": e.to_string()})),
     };
-    // Refuse to reset an already-empty DB: otherwise a second reset would export
-    // nothing and overwrite the *first* reset's good snapshot with an empty one,
-    // making the earlier data unrecoverable. Restore first if that's the intent.
-    let count = |k: &str| {
-        dump.get(k)
-            .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0)
-    };
-    let has_data = ["sessions", "samples", "rollups_1m", "speed_marks"]
-        .iter()
-        .any(|k| count(k) > 0);
-    if !has_data {
-        return Json(json!({
-            "ok": false,
-            "error": "nothing to reset — the database is already empty (use restore to recover a prior snapshot)"
-        }));
-    }
-    let path = crate::config::snapshot_path();
-    if let Err(e) =
-        crate::config::atomic_write(&path, &serde_json::to_vec(&dump).unwrap_or_default())
-    {
-        return Json(json!({"ok": false, "error": format!("could not save snapshot: {e}")}));
-    }
-    if let Err(e) = s.db.wipe_all() {
-        return Json(json!({"ok": false, "error": format!("wipe failed: {e}")}));
-    }
     s.set_active_session(None);
     s.set_last_state(None);
     s.invalidate_today(); // the DB is now empty; don't serve cached totals
@@ -701,9 +652,7 @@ async fn api_data_reset(State(s): State<Arc<AppState>>) -> Json<Value> {
     st.setup_complete = false;
     crate::config::save_settings(&st);
     s.set_device_id(None); // stops the worker and wakes it to wait for re-pair
-    Json(
-        json!({"ok": true, "snapshot_sessions": count("sessions"), "snapshot_samples": count("samples")}),
-    )
+    Json(json!({"ok": true, "snapshot_sessions": sessions, "snapshot_samples": samples}))
 }
 
 #[derive(Deserialize)]
@@ -868,11 +817,13 @@ async fn api_diag(State(s): State<Arc<AppState>>, Query(p): Query<DiagParams>) -
         m.insert("app_version".into(), json!(env!("CARGO_PKG_VERSION")));
         m.insert(
             "generated_at".into(),
-            json!(chrono::Local::now().timestamp()),
+            json!(jiff::Timestamp::now().as_second()),
         );
         m.insert(
             "generated_at_iso".into(),
-            json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
+            json!(jiff::ZonedDateTime::now()
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()),
         );
         m.insert("display_unit".into(), json!(s.display_unit()));
         // Samples the plausibility gate stripped a field from since launch.
@@ -945,10 +896,21 @@ async fn api_import(
 // ---- WebSocket -------------------------------------------------------------
 
 async fn ws_handler(ws: WebSocketUpgrade, State(s): State<Arc<AppState>>) -> Response {
-    ws.on_upgrade(move |socket| ws_loop(socket, s))
+    ws.max_frame_size(1024)
+        .max_message_size(1024)
+        .on_upgrade(move |socket| ws_loop(socket, s))
 }
 
 async fn ws_loop(mut socket: WebSocket, s: Arc<AppState>) {
+    // Browser sockets cannot set custom headers. Keep credentials out of the
+    // URL and withhold both the snapshot and subscription until authenticated.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()).await;
+    let Ok(Some(Ok(Message::Text(token)))) = first else {
+        return;
+    };
+    if token.is_empty() || token != s.token {
+        return;
+    }
     // Initial snapshot.
     let mut snap = s.snapshot();
     if let Value::Object(ref mut m) = snap {
@@ -969,7 +931,7 @@ async fn ws_loop(mut socket: WebSocket, s: Arc<AppState>) {
                 Err(_) => continue, // lagged; keep going
             },
             incoming = socket.recv() => {
-                if incoming.is_none() { break; }
+                if !matches!(incoming, Some(Ok(Message::Ping(_) | Message::Pong(_)))) { break; }
             }
         }
     }

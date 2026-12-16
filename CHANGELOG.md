@@ -9,10 +9,43 @@ commit messages.
 
 ## Unreleased
 
+- Keep per-recorder totals consistent across exports, sync and midnight.
+  Keep a reporting time zone and use stable session IDs for synced deletions.
 - Ignore pairs of stale counter readings when the next sample returns to
   the prior series. Keep genuine resets and reconnect increments (#11).
+- Combine split FTMS notifications into one reading. Leave unavailable
+  energy, slope, force and power fields empty (#13).
+- Read the Merach UltraWalk W60 Plus step count over Bluetooth FTMS. If the
+  step extension is incomplete, keep recording the standard treadmill data.
+- Integrate the conservative BA09-B step-counter and reconnect fix from the
+  0.5.3-pr6.1 test build. The narrowed signature still lacks new hardware validation.
 
-<!-- Nothing yet. Write what changed here; a release cannot be cut from an empty section. -->
+- Building from source now requires Rust 1.89. Update bundled SQLite,
+  JSON, ZIP, URL and runtime dependencies and use Jiff for local dates.
+- Breaking API change (#9). Send the per-launch token on all HTTP reads
+  except health, and as the first text frame on the live WebSocket. The CLI
+  handles this automatically. Update connected clients before upgrading.
+- Preserve a peer's recorded minutes when rolling up local data and prevent
+  overlapping raw samples from doubling the charts (#10).
+- Reject malformed replacement backups before clearing history. Restore
+  archived raw samples even when they predate the normal retention window.
+  Save and clear history under one database lock during a reset.
+- Reconnect after a LifeSpan poll timeout so a delayed reading cannot be
+  recorded under the next metric (#16).
+
+## 0.5.3-pr6.1
+
+- **PitPat: steps on the SupeRun BA09-B.** This pad (advertises as
+  `PitPat-T01`, sold as DeerRun) always sends zero in the usual step field;
+  Trot now reads its step counter from its 60-byte status frame, so steps are
+  recorded instead of staying at 0. The contributor tested the original patch
+  on hardware; this prerelease restricts it to the captured header, firmware 37
+  and byte-24 signature, with negative tests for other signatures. This narrowed
+  build awaits hardware validation and is not general compatibility certification.
+- **PitPat: reconnecting no longer gives up.** After the first connection the
+  pad reports its Bluetooth module's default name (`Mindtree-HID`), which Trot
+  refused on every reconnect until auto-connect gave up. That name now counts
+  as no name, so the pad is recognised by its PitPat Bluetooth layout.
 
 ## 0.5.2
 

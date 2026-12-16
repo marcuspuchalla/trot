@@ -40,24 +40,28 @@ pub struct DevicesConfig {
 /// On Unix the temp file is created 0600 **before** any bytes are written, so the
 /// content is never briefly world-readable — this matters for `runtime.json`,
 /// which carries the API token. Setting the mode after the rename (as we used to)
-/// left exactly such a window. `sync_all` before the rename means the rename is
-/// durable, not just atomic.
+/// left exactly such a window. Use an exclusive file per writer so concurrent
+/// saves cannot truncate each other's temporary files.
 pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    std::fs::rename(&tmp, path)
+    let mut f = opts.open(&tmp)?;
+    let result = (move || {
+        f.write_all(data)?;
+        f.sync_all()
+    })()
+    .and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn init_paths(data_dir: &std::path::Path) {
@@ -100,7 +104,10 @@ pub fn default_recorder_id() -> String {
         .clone()
 }
 fn default_reporting_timezone() -> String {
-    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into())
+    jiff::tz::TimeZone::system()
+        .iana_name()
+        .unwrap_or("UTC")
+        .to_owned()
 }
 pub fn recorder_id() -> String {
     static ID: OnceLock<String> = OnceLock::new();
@@ -149,14 +156,6 @@ pub fn load_settings() -> AppSettings {
                 if s.legacy_device_name.is_none() {
                     s.legacy_device_name = Some(s.device_name.clone());
                 }
-                // Persist additive defaults before returning them. Existing IDs
-                // are never regenerated merely because a label changes.
-                if !text.contains("\"recorder_id\"")
-                    || !text.contains("\"legacy_device_name\"")
-                    || !text.contains("\"reporting_timezone\"")
-                {
-                    save_settings(&s);
-                }
                 return s;
             }
         }
@@ -173,8 +172,63 @@ pub fn load_settings() -> AppSettings {
     if load_devices().active.is_some() {
         s.setup_complete = true;
     }
-    save_settings(&s);
     s
+}
+
+/// Persist new IDs before attributing any history to them. Never replace
+/// malformed files with defaults or continue with an ID that failed to save.
+pub(crate) fn prepare_identities(dir: &std::path::Path) -> anyhow::Result<()> {
+    use serde_json::Value;
+    let settings = dir.join("settings.json");
+    let devices = dir.join("devices.json");
+    let mut device_update = None;
+    if devices.try_exists()? {
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&devices)?)?;
+        anyhow::ensure!(
+            data.is_object() && data["devices"].is_array(),
+            "invalid device settings"
+        );
+        let cfg: DevicesConfig = serde_json::from_value(data.clone())?;
+        let mut changed = false;
+        for (i, device) in cfg.devices.iter().enumerate() {
+            anyhow::ensure!(!device.treadmill_uid.is_empty(), "empty treadmill identity");
+            let row = &mut data["devices"][i];
+            anyhow::ensure!(row.is_object(), "invalid device entry");
+            if row.get("treadmill_uid").is_none() {
+                row["treadmill_uid"] = Value::String(device.treadmill_uid.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            device_update = Some(serde_json::to_vec_pretty(&data)?);
+        }
+    }
+    let existing = settings.try_exists()?;
+    let mut data: Value = if existing {
+        serde_json::from_slice(&std::fs::read(&settings)?)?
+    } else {
+        serde_json::to_value(load_settings())?
+    };
+    let parsed: AppSettings = serde_json::from_value(data.clone())?;
+    anyhow::ensure!(
+        data.is_object() && !parsed.recorder_id.is_empty(),
+        "invalid recorder settings"
+    );
+    if !existing
+        || data.get("recorder_id").is_none()
+        || data["legacy_device_name"].is_null()
+        || data.get("reporting_timezone").is_none()
+    {
+        data["recorder_id"] = Value::String(parsed.recorder_id);
+        data["legacy_device_name"] =
+            Value::String(parsed.legacy_device_name.unwrap_or(parsed.device_name));
+        data["reporting_timezone"] = Value::String(parsed.reporting_timezone);
+        atomic_write(&settings, &serde_json::to_vec_pretty(&data)?)?;
+    }
+    if let Some(bytes) = device_update {
+        atomic_write(&devices, &bytes)?;
+    }
+    Ok(())
 }
 
 pub fn save_settings(s: &AppSettings) {
@@ -235,9 +289,6 @@ pub fn load_devices() -> DevicesConfig {
     if let Some(path) = DEVICES_FILE.get() {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(cfg) = serde_json::from_str::<DevicesConfig>(&text) {
-                if !text.contains("treadmill_uid") {
-                    save_devices(&cfg);
-                }
                 return cfg;
             }
         }
@@ -352,6 +403,36 @@ pub fn display_unit() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn migrate_partial_identities_once_and_preserve_unreadable_settings() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("trot-identity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        let devices = dir.join("devices.json");
+        let old = br#"{"active":"a","devices":[{"id":"a","name":"A","last_seen":1,"treadmill_uid":"keep"},{"id":"b","name":"B","last_seen":2}]}"#;
+        std::fs::write(&devices, old).unwrap();
+        std::fs::write(&settings, b"{").unwrap();
+        assert!(prepare_identities(&dir).is_err());
+        assert_eq!(std::fs::read(&settings).unwrap(), b"{");
+        assert_eq!(std::fs::read(&devices).unwrap(), old);
+        std::fs::write(&settings, br#"{"device_name":"first","extra":17}"#).unwrap();
+        prepare_identities(&dir).unwrap();
+        let read = |path: &PathBuf| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let original = read(&settings);
+        let paired = read(&devices);
+        assert!(original["recorder_id"].is_string());
+        assert_eq!(original["legacy_device_name"], "first");
+        assert_eq!(original["extra"], 17);
+        assert_eq!(paired["devices"][0]["treadmill_uid"], "keep");
+        assert!(paired["devices"][1]["treadmill_uid"].is_string());
+        prepare_identities(&dir).unwrap();
+        assert_eq!(read(&settings), original);
+        assert_eq!(read(&devices), paired);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// `runtime.json` carries the API token, so the file must never exist in a
     /// world-readable state — not even briefly. Creating it 0600 up front (rather
     /// than chmod-ing after the rename) is what guarantees that.
@@ -364,7 +445,7 @@ mod tests {
     fn atomic_write_creates_private_files() {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("trot-atomic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("trot-atomic-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("runtime.json");
 
@@ -379,11 +460,14 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        // No temp file is left behind.
-        assert!(
-            !dir.join("runtime.tmp").exists(),
-            "temp file must be renamed away"
-        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // An existing sibling must never receive the next token.
+        let other = dir.join("other");
+        std::fs::write(&other, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("runtime.tmp")).unwrap();
+        atomic_write(&path, b"third").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

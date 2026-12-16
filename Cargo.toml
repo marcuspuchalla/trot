@@ -6,7 +6,7 @@ members = ["crates/trot-accounting", "crates/trot-core", "crates/trot-daemon"]
 edition = "2021"
 license = "GPL-3.0-or-later"
 authors = ["Marcus Puchalla"]
-rust-version = "1.85"
+rust-version = "1.89"
 repository = "https://github.com/marcuspuchalla/trot"
 homepage = "https://trot.puchalla.dev"
 
